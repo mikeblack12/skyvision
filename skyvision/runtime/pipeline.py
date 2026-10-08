@@ -22,6 +22,7 @@ from ..planning.exploration import Breadcrumbs, Explorer
 from ..planning.global_planner import GlobalPlanner
 from ..planning.local_planner import LocalPlanner, PlannerInput
 from ..planning.mpc import TrackingMPC
+from ..planning.route_memory import MemoryFollower, OptimizerConfig, RouteMemory, RouteReference, optimise_route
 from ..planning.speed_governor import SpeedGovernor
 from ..safety.cbf import CBFSafetyFilter
 from ..safety.geofence import Geofence
@@ -79,6 +80,33 @@ class Autonomy:
         self.telemetry = Telemetry()
         self._return_path: list[np.ndarray] = []
         self.conditions: dict = {}
+        # route memory (teach and repeat)
+        self.memory: RouteMemory | None = None
+        self.memory_ref: RouteReference | None = None
+        self.memory_follower: MemoryFollower | None = None
+        self.flown: list[np.ndarray] = []
+
+    # -------------------------------------------------------- route memory
+    def use_memory(self, mem: RouteMemory, opt: OptimizerConfig | None = None) -> RouteReference:
+        """Load a remembered route: map prior + optimised reference path."""
+        self.memory = mem
+        self.map.apply_prior(mem.map_snapshot)
+        opt = opt or OptimizerConfig(v_max=self.cfg.governor.absolute_max_speed,
+                                     clearance=self.planner.hard_clearance + 0.45,
+                                     min_clearance=self.planner.hard_clearance + 0.15)
+        self.memory_ref = optimise_route(mem, self.map, opt)
+        self.memory_follower = MemoryFollower(self.memory_ref)
+        return self.memory_ref
+
+    def remember(self, run_time: float, anchor: dict | None = None) -> RouteMemory:
+        """Memory to save after a SUCCESSFUL run (first run or an update)."""
+        path = np.array(self.flown) if self.flown else np.array([self.vehicle.state().position])
+        if self.goal is not None:
+            path = np.vstack([path, self.goal[None]])
+        if self.memory is not None:
+            return self.memory.updated_with(path, run_time, self.map)
+        return RouteMemory.first(path[0], self.goal if self.goal is not None else path[-1], path, run_time,
+                                 self.map, anchor)
 
     # --------------------------------------------------------------- goals
     def set_goal(self, goal: np.ndarray) -> None:
@@ -138,13 +166,27 @@ class Autonomy:
             goal = fg.position if fg is not None else st.position
         if goal is None:
             return None
+        if not self.flown or np.linalg.norm(st.position - self.flown[-1]) >= 0.5:
+            self.flown.append(st.position.copy())
+        cap = self._speed_cap()
+        # remembered route: follow it while the next seconds are clear in the LIVE world
+        if (self.memory_follower is not None and self.goal is not None and goal is self.goal
+                and (d is None or d.action in (Action.CONTINUE, Action.SLOW))):
+            tr = self.memory_follower.trajectory(st.position, st.velocity, cap, stamp)
+            if tr is not None and self.memory_follower.validate(tr, self.map, self.planner.hard_clearance,
+                                                                 self.tracker.confirmed(),
+                                                                 self.cfg.planner.clearance_people):
+                self.trajectory = tr
+                self.planner.last_best = None
+                self.telemetry.plan_label = tr.label
+                self.telemetry.speed_cap = cap
+                return tr
         # global route (2 Hz) -> intermediate goal for the local planner
         if stamp - self._last_global >= self.global_period:
             self.global_planner.plan(st.position, goal)
             self._last_global = stamp
         final_goal = goal
         goal = self.global_planner.local_goal(st.position, goal)
-        cap = self._speed_cap()
         ctg = self.global_planner.cost_to_go if self.global_planner.ctg is not None else None
         inp = PlannerInput(st.position, st.velocity, goal, cap, self.tracker.confirmed(),
                            prev_velocity_cmd=self.prev_cmd, cost_to_go=ctg, final_goal=final_goal,

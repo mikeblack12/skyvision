@@ -23,5 +23,20 @@ class TestSIL(unittest.TestCase):
         self.assertTrue(r["reached"], r)
 
 
+
+class TestTeachAndRepeat(unittest.TestCase):
+    def test_repeat_run_uses_memory_and_is_not_slower(self):
+        from run_sil import repeat
+        runs = repeat(2, trees=30, seed=1, max_time=40.0)
+        runs[-1].pop("_memory", None)
+        first, second = runs
+        self.assertTrue(first["reached"] and second["reached"])
+        self.assertFalse(first["collided"] or second["collided"])
+        self.assertTrue(second["used_memory"])
+        self.assertGreater(second["memory_route_share"], 0.8)
+        self.assertLess(second["time_s"], first["time_s"])
+        self.assertGreater(second["min_tree_clearance_m"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

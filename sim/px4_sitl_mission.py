@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from skyvision.core.config import load_config  # noqa: E402
 from skyvision.core.types import HealthReport, VelocityCommand  # noqa: E402
+from skyvision.planning.route_memory import RouteMemory  # noqa: E402
 from skyvision.runtime.pipeline import Autonomy  # noqa: E402
 from skyvision.safety.geofence import Geofence, Zone  # noqa: E402
 from skyvision.vehicle.sim import VirtualDepthSensor, World  # noqa: E402
@@ -225,7 +226,29 @@ def run(args) -> dict:
         time.sleep(0.05)
     phase["name"] = "auto"
     auto.set_goal(goal)
-    print(f"[mission] autonomy engaged: goal {goal.tolist()} through {len(world.cylinders)} virtual trees")
+    anchor = {"frame": "px4-local", "trees": len(world.cylinders), "seed": args.seed, "anchor": args.anchor}
+    mem_file, mem = None, None
+    if args.memory_dir:
+        mdir = Path(args.memory_dir); mdir.mkdir(parents=True, exist_ok=True)
+        here = veh.state().position
+        for f in sorted(mdir.glob("route_*.npz")):
+            cand = RouteMemory.load(f)
+            if cand.anchor == anchor and cand.matches(here, goal, tol=4.0):
+                mem_file, mem = f, cand
+                break
+        if mem is not None:
+            try:
+                ref = auto.use_memory(mem)
+                print(f"[mission] route memory {mem_file.name}: {len(mem.run_times)} earlier run(s), best "
+                      f"{mem.best_time:.1f} s; optimised route {ref.length:.1f} m (flown {ref.raw_length:.1f} m)")
+            except ValueError as e:      # e.g. map grid not aligned (use --anchor origin)
+                print(f"[mission] route memory not usable here: {e}")
+                mem = None
+        if mem_file is None:
+            mem_file = mdir / (f"route_{here[0]:.0f}_{here[1]:.0f}_to_{goal[0]:.0f}_{goal[1]:.0f}.npz"
+                               .replace("-", "m"))
+    print(f"[mission] autonomy engaged: goal {goal.tolist()} through {len(world.cylinders)} virtual trees"
+          + (" (flying the remembered route)" if mem is not None else ""))
 
     result = {"reached": False, "collided": False, "fault": args.fault}
     period = 1.0 / args.perception_hz
@@ -294,7 +317,17 @@ def run(args) -> dict:
         "px4_statustext_tail": [s[1] for s in list(veh.statustext)[-6:]],
         "trees": len(world.cylinders), "seed": args.seed,
     })
-    tag = f"px4_{args.fault or 'nominal'}_s{args.seed}"
+    mf = auto.memory_follower
+    result["used_memory"] = mem is not None if args.memory_dir else False
+    if mf is not None:
+        tot = mf.engaged_cycles + mf.blocked_cycles
+        result["memory_route_share"] = round(mf.engaged_cycles / max(tot, 1), 2)
+        result["route_blocked_events"] = mf.blocked_events
+    if args.memory_dir and result["reached"] and not result["collided"] and not args.fault:
+        auto.remember(t_mission, anchor).save(mem_file)
+        result["memory_saved"] = str(mem_file)
+        print(f"[mission] route memory saved: {mem_file}")
+    tag = f"px4_{args.fault or 'nominal'}_s{args.seed}" + ("_memory" if result["used_memory"] else "")
     rec.save_csv(out / f"{tag}.csv")
     for c in world.cylinders:          # back to the mission frame for the plot
         c.x -= o[0]; c.y -= o[1]
@@ -320,6 +353,7 @@ def main(argv=None):
     p.add_argument("--control-hz", type=float, default=50.0)
     p.add_argument("--perception-hz", type=float, default=8.0)
     p.add_argument("--max-time", type=float, default=90.0)
+    p.add_argument("--memory-dir", help="learn routes here; later flights between the same points reuse them")
     p.add_argument("--anchor", choices=["start", "origin"], default="start",
                    help="'origin' keeps the forest at PX4's local origin (use with the Gazebo world file)")
     p.add_argument("--rtl-alt", type=float, default=20.0, help="PX4 RTL_RETURN_ALT (above tallest tree)")

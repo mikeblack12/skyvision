@@ -80,7 +80,7 @@ class SarMission:
         self.state = "SEARCH"
         self.queue: list[np.ndarray] = []
         self.finds: list[Find] = []
-        self.rejected: list[np.ndarray] = []
+        self.rejected: list[tuple[np.ndarray, str]] = []   # (position, kind)
         self.candidate: dict | None = None
         self.sprt: SPRT | None = None
         self.events: list[Event] = []
@@ -154,9 +154,12 @@ class SarMission:
         kinds = self.cfg.target_kinds
         relevant = [d for d in dets if d["kind"] in kinds]
         if self.state in ("SEARCH", "REACQUIRE"):
+            # duplicates are judged per kind: a person standing next to a
+            # confirmed vehicle is a new find, not the vehicle again
             fresh = [d for d in relevant
-                     if not self._near(d["pos"], [f.pos for f in self.finds if f.status == "confirmed"], self.cfg.dedup_radius)
-                     and not self._near(d["pos"], self.rejected, self.cfg.dedup_radius)]
+                     if not self._near(d["pos"], [f.pos for f in self.finds
+                                                  if f.status == "confirmed" and f.kind == d["kind"]], self.cfg.dedup_radius)
+                     and not self._near(d["pos"], [p for p, k in self.rejected if k == d["kind"]], self.cfg.dedup_radius)]
             if self.state == "REACQUIRE" and self.focus is not None:
                 age = t - self.focus.last_seen
                 reach = 15.0 + self.cfg.subject_speed * age * 1.5
@@ -239,7 +242,7 @@ class SarMission:
                 if verdict == "confirmed":
                     self._on_confirmed(t)
                 elif verdict == "rejected" or self.sprt.looks >= c.confirm_max_looks:
-                    self.rejected.append(cand["pos"].copy())
+                    self.rejected.append((cand["pos"].copy(), cand["kind"]))
                     self.log(t, "candidate_rejected", at=np_list(cand["pos"]), looks=self.sprt.looks,
                              posterior=round(self.sprt.posterior, 3))
                     self.candidate = None

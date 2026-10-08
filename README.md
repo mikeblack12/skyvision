@@ -67,6 +67,47 @@ certificate (`signtool sign /fd SHA256 /a skyvision.exe`).
 `.github/workflows/build-windows.yml` builds both on GitHub and tests them on a real
 Windows runner (run it from the Actions tab, or push a `v*` tag).
 
+## Route memory: faster repeat flights (teach and repeat)
+
+The first flight between two points explores. After it succeeds, SkyVision
+saves the obstacle map and the flown path. Later flights between the same
+points:
+
+1. load the remembered map as a prior (live sensing always overrides it);
+2. straighten the path and relax it like an elastic band into smooth curves,
+   keeping at least 1.3 m (target 1.6 m) from remembered obstacles;
+3. plan the fastest speed profile: limited by turn radius (4.5 m/s² lateral),
+   acceleration/braking (3 m/s²) and the live sensing-range speed cap;
+4. follow that route, but check the next 3 s against the **live** map and
+   tracked people every cycle. If something new blocks it, the normal planner
+   takes over until the route is clear, and the updated map is remembered.
+
+The safety filter and the sensing-range speed cap are never bypassed: a new
+obstacle can only be seen within the camera's range, so memory cannot raise
+the top speed past what the drone could stop for. It removes the other
+slowdowns (exploring unknown space, hesitant turns, detours).
+
+```bash
+skyvision sil --repeat 3                 # learn, then fly the same route twice more
+skyvision sil --repeat 3 --block-route   # a new tree appears on the learned route
+skyvision sil --memory route.npz         # keep the memory between program runs
+skyvision px4 --anchor origin --memory-dir routes   # with PX4 (one file per start/goal pair)
+```
+
+Measured (third flight vs first; zero collisions in all 47 flights):
+
+| Setup | Faster by | Notes |
+| --- | --- | --- |
+| Built-in simulator, 35 m course, 5 forests | 11-23 % (typ. 20 %) | 100 % of repeat flights on the remembered route |
+| Built-in simulator, 60 m course, 4 dense forests | 3-26 % (avg. 15 %) | peak 10.3 m/s |
+| New tree placed on the learned route, 2 forests | -12 % to +29 % | detected and avoided every time; the next flight routes around it |
+| PX4 SITL, 35 m out and back, 8 m/s cap | 5-8 % | PX4's default 3 m/s² acceleration limit dominates; raise `MPC_ACC_HOR` (ArduPilot: `WPNAV_ACCEL`) within your airframe's limits |
+
+Known gaps: one 40-tree forest where the *first* (exploring) flight stalls, so
+nothing is learned; repeat flights need the same local frame (same GPS/EKF
+origin). GPS-denied repeat flights would need visual relocalisation, which is
+not implemented yet.
+
 ## Repository map
 
 | Path | What it does | Spec section |
