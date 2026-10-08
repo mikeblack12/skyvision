@@ -84,6 +84,30 @@ jobs:
           $m = $mission | ConvertFrom-Json
           Write-Output "::notice title=standalone exe SIL mission on Windows::reached=$($m.reached) collided=$($m.collided) min_clearance_m=$($m.min_clearance_m) time_s=$($m.time_s)"
           if (-not $m.reached -or $m.collided) { exit 1 }
+      - name: Prove it runs with NO Python on the machine
+        shell: pwsh
+        run: |
+          # copy the exe somewhere neutral, strip every Python from PATH and the registry view
+          New-Item -ItemType Directory -Force C:\nopy | Out-Null
+          Copy-Item dist\standalone\skyvision-standalone.exe C:\nopy\SkyVision.exe
+          # the Python launcher lives in C:\Windows; move it away too
+          foreach ($f in "C:\Windows\py.exe", "C:\Windows\pyw.exe") { if (Test-Path $f) { Rename-Item $f "$f.hidden" } }
+          $env:PATH = "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem"
+          Remove-Item Env:PYTHONHOME -ErrorAction SilentlyContinue
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          Remove-Item Env:pythonLocation -ErrorAction SilentlyContinue
+          Set-Location C:\nopy
+          $py = (Get-Command python, python3, py -ErrorAction SilentlyContinue | Measure-Object).Count
+          cmd /c "SkyVision.exe selftest -q > selftest.txt 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content selftest.txt
+          $line = (Select-String -Path selftest.txt -Pattern "^Ran \d+ tests").Line
+          $verdict = (Get-Content selftest.txt | Select-Object -Last 1)
+          Write-Output "::notice title=SkyVision.exe with no Python on PATH::python commands visible: $py; $line $verdict (exit $code)"
+          if ($code -ne 0 -or $py -ne 0) { exit 1 }
+          cmd /c "SkyVision.exe sar --only flood_rooftops --out sar_out > sar.txt 2>&1"
+          if ($LASTEXITCODE -ne 0) { Get-Content sar.txt; exit 1 }
+          Write-Output "::notice title=SkyVision.exe sar with no Python::$((Get-Content sar.txt) -join ' ')"
       - uses: actions/upload-artifact@v4
         with:
           name: skyvision-standalone
@@ -105,13 +129,17 @@ jobs:
         run: |
           set -e
           mkdir out
-          cp art/skyvision-standalone/skyvision-standalone.exe out/
-          cp art/skyvision-launcher/skyvision.exe art/skyvision-launcher/skyvision-windows-arm64.exe out/
-          (cd out && sha256sum * > SHA256SUMS.txt)
+          cp art/skyvision-standalone/skyvision-standalone.exe out/SkyVision.exe
+          (cd out && sha256sum SkyVision.exe > SHA256SUMS.txt)
+          HASH=$(cut -d' ' -f1 out/SHA256SUMS.txt)
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then TAG="build-${GITHUB_RUN_NUMBER}"; fi
-          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+          gh release create "$TAG" out/SkyVision.exe --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "SkyVision $TAG" \
-            --notes "skyvision-standalone.exe: Windows x64, no Python needed (built and self-tested on windows-latest).
-          skyvision.exe / skyvision-windows-arm64.exe: small launchers that use an installed Python 3.10+.
-          Unsigned: if SmartScreen warns, choose More info > Run anyway. Verify with SHA256SUMS.txt."
+            --notes "**SkyVision.exe**: Windows 10/11 x64. Download and run; nothing else to install (no Python).
+          Tested on windows-latest with no Python on PATH: selftest and SAR scenario pass.
+
+          Usage (cmd or PowerShell): SkyVision.exe selftest | sil | sar | px4 | export-world | info
+
+          Unsigned: if SmartScreen warns, choose More info > Run anyway.
+          SHA256: $HASH"
