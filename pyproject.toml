@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skyvision"
+version = "0.1.0"
+description = "Multi-spectral perception, planning and safety stack for autonomous UAVs"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10", "pyyaml>=6"]
+
+[project.optional-dependencies]
+# training / export (workstation or cloud)
+train = ["torch>=2.2", "onnx>=1.15"]
+# on-aircraft runtime (TensorRT comes from JetPack, not pip)
+runtime = ["pymavlink>=2.4", "opencv-python-headless>=4.8"]
+thermal-detector = ["ultralytics>=8.1"]   # AGPL-3.0: see tools/train_thermal_detector.py
+dev = ["pytest>=7"]
+
+[project.scripts]
+skyvision = "skyvision.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["skyvision*", "sim*"]

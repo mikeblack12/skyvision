@@ -1,0 +1,39 @@
+{
+  "reached": true,
+  "collided": false,
+  "fault": "depth_blackout",
+  "mission_time_s": 21.47,
+  "min_clearance_m": 1.67,
+  "mean_speed_mps": 1.74,
+  "max_speed_mps": 3.7,
+  "cbf_active_fraction": 0.26,
+  "integrity_transitions": [
+    [
+      9.02,
+      "NOMINAL",
+      "CONSERVATIVE",
+      [
+        "forward depth valid 0%"
+      ]
+    ],
+    [
+      9.4,
+      "CONSERVATIVE",
+      "SAFE_STOP",
+      [
+        "no valid forward depth"
+      ]
+    ],
+    [
+      13.97,
+      "SAFE_STOP",
+      "NOMINAL",
+      []
+    ]
+  ],
+  "px4_failsafe_after_s": null,
+  "landed_and_disarmed": true,
+  "px4_statustext_tail": [],
+  "trees": 30,
+  "seed": 2
+}

@@ -1,0 +1,29 @@
+# SkyVision configuration: fully unmanned fixed-wing, A22 Foxbat class.
+# Performance figures are approximate; replace with the aircraft handbook values.
+airframe: fixed_wing
+
+fixed_wing:
+  cruise_speed: 42.0        # m/s
+  stall_speed: 16.0         # m/s, flaps down
+  approach_speed: 25.0
+  max_bank_deg: 30.0
+  max_climb_rate: 4.0
+  miss_distance: 50.0       # m, terrain/obstacles
+  traffic_miss_distance: 150.0
+  min_agl: 150.0            # m outside approach/landing
+  latency: 1.0              # s detection-to-manoeuvre incl. airframe response
+
+stereo:
+  width: 1280
+  height: 800
+  fx: 1500.0                # narrow FOV wing-mounted stereo
+  fy: 1500.0
+  cx: 640.0
+  cy: 400.0
+  baseline: 3.0             # m, across the wing; needs online extrinsic tracking
+
+map:
+  resolution: 2.0
+  size_xy: 1000.0
+  size_z: 300.0
+  max_range: 500.0

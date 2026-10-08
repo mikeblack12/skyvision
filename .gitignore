@@ -1,0 +1,8 @@
+__pycache__/
+/dist/
+/build/
+.build-venv/
+launcher/payload.zip
+launcher/payload.version
+/sitl_results/
+/sar_results/

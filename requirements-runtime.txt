@@ -1,0 +1,6 @@
+# Runtime dependencies installed by skyvision.exe into its private environment.
+numpy>=1.24
+scipy>=1.10
+pyyaml>=6
+matplotlib>=3.7
+pymavlink>=2.4.41

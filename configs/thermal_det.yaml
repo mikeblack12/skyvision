@@ -1,0 +1,16 @@
+# Ultralytics dataset file for the thermal-only detector.
+# Build the folders with tools/flir_to_yolo.py plus your own aerial thermal data.
+path: datasets
+train:
+  - flir_thermal/train/images
+  - own_aerial_thermal/train/images
+val:
+  - own_aerial_thermal/val/images     # validate on AERIAL data, not car-view FLIR
+names:
+  0: person
+  1: vehicle
+  2: animal
+  3: pole
+  4: wire
+  5: static_obstacle
+  6: unknown

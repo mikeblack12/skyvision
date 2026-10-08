@@ -1,0 +1,201 @@
+<?xml version="1.0"?>
+<!-- SkyVision virtual forest: 30 trees. Origin = PX4 spawn/home, x=East, y=North. -->
+<sdf version="1.9"><world name="skyvision_forest">
+  <physics type="ode"><max_step_size>0.004</max_step_size><real_time_factor>1.0</real_time_factor></physics>
+  <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+  <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+  <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+  <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors"><render_engine>ogre2</render_engine></plugin>
+  <plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+  <plugin filename="gz-sim-air-pressure-system" name="gz::sim::systems::AirPressure"/>
+  <plugin filename="gz-sim-magnetometer-system" name="gz::sim::systems::Magnetometer"/>
+  <plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+  <spherical_coordinates><surface_model>EARTH_WGS84</surface_model><world_frame_orientation>ENU</world_frame_orientation>
+    <latitude_deg>47.397971</latitude_deg><longitude_deg>8.546164</longitude_deg><elevation>0</elevation></spherical_coordinates>
+  <light type="directional" name="sun"><cast_shadows>true</cast_shadows><pose>0 0 10 0 0 0</pose>
+    <diffuse>0.8 0.8 0.8 1</diffuse><direction>-0.5 0.1 -0.9</direction></light>
+  <model name="ground_plane"><static>true</static><link name="link">
+    <collision name="c"><geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry></collision>
+    <visual name="v"><geometry><plane><normal>0 0 1</normal><size>200 200</size></plane></geometry>
+      <material><ambient>0.3 0.45 0.25 1</ambient><diffuse>0.3 0.45 0.25 1</diffuse></material></visual></link></model>
+    <model name="tree_0"><static>true</static><pose>11.325 -4.030 3.414 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.435</radius><length>6.827</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.435</radius><length>6.827</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_1"><static>true</static><pose>20.803 4.571 3.248 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.216</radius><length>6.496</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.216</radius><length>6.496</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_2"><static>true</static><pose>11.699 3.149 3.675 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.347</radius><length>7.351</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.347</radius><length>7.351</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_3"><static>true</static><pose>16.114 3.386 5.849 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.298</radius><length>11.699</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.298</radius><length>11.699</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_4"><static>true</static><pose>31.088 3.661 3.843 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.287</radius><length>7.685</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.287</radius><length>7.685</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_5"><static>true</static><pose>13.687 0.221 6.490 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.462</radius><length>12.980</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.462</radius><length>12.980</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_6"><static>true</static><pose>12.908 8.484 6.122 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.315</radius><length>12.244</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.315</radius><length>12.244</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_7"><static>true</static><pose>7.002 -7.909 6.980 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.221</radius><length>13.960</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.221</radius><length>13.960</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_8"><static>true</static><pose>23.035 6.985 4.829 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.376</radius><length>9.659</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.376</radius><length>9.659</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_9"><static>true</static><pose>18.464 1.869 4.972 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.452</radius><length>9.944</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.452</radius><length>9.944</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_10"><static>true</static><pose>28.983 2.274 5.241 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.440</radius><length>10.483</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.440</radius><length>10.483</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_11"><static>true</static><pose>23.391 -3.219 3.973 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.333</radius><length>7.946</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.333</radius><length>7.946</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_12"><static>true</static><pose>6.820 -9.228 5.054 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.396</radius><length>10.108</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.396</radius><length>10.108</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_13"><static>true</static><pose>29.137 6.704 7.382 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.285</radius><length>14.763</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.285</radius><length>14.763</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_14"><static>true</static><pose>20.578 5.318 3.883 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.293</radius><length>7.766</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.293</radius><length>7.766</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_15"><static>true</static><pose>8.810 -6.376 3.507 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.361</radius><length>7.014</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.361</radius><length>7.014</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_16"><static>true</static><pose>4.558 6.660 5.028 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.185</radius><length>10.055</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.185</radius><length>10.055</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_17"><static>true</static><pose>17.678 2.405 7.218 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.326</radius><length>14.436</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.326</radius><length>14.436</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_18"><static>true</static><pose>25.011 1.489 5.279 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.366</radius><length>10.559</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.366</radius><length>10.559</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_19"><static>true</static><pose>31.013 -5.467 5.498 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.391</radius><length>10.996</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.391</radius><length>10.996</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_20"><static>true</static><pose>5.176 -4.077 6.531 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.475</radius><length>13.061</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.475</radius><length>13.061</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_21"><static>true</static><pose>4.359 -4.067 6.724 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.153</radius><length>13.447</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.153</radius><length>13.447</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_22"><static>true</static><pose>7.090 -8.851 5.006 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.494</radius><length>10.013</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.494</radius><length>10.013</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_23"><static>true</static><pose>12.915 -9.020 4.647 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.286</radius><length>9.294</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.286</radius><length>9.294</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_24"><static>true</static><pose>18.657 -9.864 3.944 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.202</radius><length>7.889</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.202</radius><length>7.889</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_25"><static>true</static><pose>16.334 -3.954 4.284 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.365</radius><length>8.569</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.365</radius><length>8.569</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_26"><static>true</static><pose>29.470 9.237 3.941 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.171</radius><length>7.882</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.171</radius><length>7.882</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_27"><static>true</static><pose>19.765 5.413 3.832 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.172</radius><length>7.663</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.172</radius><length>7.663</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_28"><static>true</static><pose>16.788 3.374 6.901 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.466</radius><length>13.803</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.466</radius><length>13.803</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+    <model name="tree_29"><static>true</static><pose>26.225 -8.945 5.766 0 0 0</pose>
+      <link name="link">
+        <collision name="c"><geometry><cylinder><radius>0.492</radius><length>11.532</length></cylinder></geometry></collision>
+        <visual name="v"><geometry><cylinder><radius>0.492</radius><length>11.532</length></cylinder></geometry>
+          <material><ambient>0.35 0.25 0.1 1</ambient><diffuse>0.35 0.25 0.1 1</diffuse></material></visual>
+      </link></model>
+</world></sdf>

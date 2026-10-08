@@ -1,0 +1,16 @@
+{
+  "reached": false,
+  "collided": false,
+  "fault": "companion_loss",
+  "mission_time_s": 10.65,
+  "min_clearance_m": 2.569,
+  "mean_speed_mps": 0.99,
+  "max_speed_mps": 2.87,
+  "cbf_active_fraction": 0.0,
+  "integrity_transitions": [],
+  "px4_failsafe_after_s": 0.9,
+  "landed_and_disarmed": true,
+  "px4_statustext_tail": [],
+  "trees": 30,
+  "seed": 2
+}

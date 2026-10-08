@@ -1,0 +1,40 @@
+# SkyVision configuration: multirotor (PX4 quad reference airframe)
+airframe: multirotor
+
+governor:
+  max_decel: 6.0          # m/s^2 usable braking (measure on your airframe)
+  latency: 0.1            # s photon-to-actuator
+  margin: 2.0             # m
+  absolute_max_speed: 14.0
+
+planner:
+  horizon: 3.0
+  dt: 0.1
+  n_primitives: 25
+  clearance_static: 1.0
+  clearance_people: 5.0
+  sigma_k: 2.0
+
+safety:
+  cbf_gamma: 1.5
+  cbf_margin: 0.6
+  hysteresis_s: 3.0
+  depth_valid_conservative: 0.6
+  recover_timeout_s: 10.0
+  conservative_speed: 1.0
+  geofence_sigma: 3.0
+
+map:
+  resolution: 0.2
+  size_xy: 40.0
+  size_z: 10.0
+  max_range: 20.0
+
+stereo:
+  width: 640
+  height: 400
+  fx: 500.0
+  fy: 500.0
+  cx: 320.0
+  cy: 200.0
+  baseline: 0.10
