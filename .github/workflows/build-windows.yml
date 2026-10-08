@@ -7,6 +7,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the executables as a GitHub Release"
+        type: boolean
+        default: true
 
 jobs:
   launcher:
@@ -42,8 +47,13 @@ jobs:
       - name: First run creates the private environment, then runs the tests
         shell: pwsh
         run: |
-          .\skyvision.exe --sv-yes --sv-private selftest -q
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c ".\skyvision.exe --sv-yes --sv-private selftest -q > selftest.txt 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content selftest.txt
+          $line = (Select-String -Path selftest.txt -Pattern "^Ran \d+ tests").Line
+          $verdict = (Get-Content selftest.txt | Select-Object -Last 3) -join " "
+          Write-Output "::notice title=launcher selftest on Windows::$line $verdict (exit $code)"
+          if ($code -ne 0) { exit $code }
           .\skyvision.exe --sv-info
           .\skyvision.exe sar --only flood_rooftops --out sar_out
           if (!(Test-Path sar_out\summary.json)) { exit 1 }
@@ -60,10 +70,48 @@ jobs:
           python -m pip install -r requirements-runtime.txt "pyinstaller>=6.6,<7"
           python -m skyvision selftest -q
           pyinstaller --noconfirm --clean --distpath dist\standalone --workpath build\pyinstaller packaging\windows\skyvision.spec
-          dist\standalone\skyvision-standalone.exe selftest -q
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c "dist\standalone\skyvision-standalone.exe selftest -q > selftest.txt 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content selftest.txt
+          $line = (Select-String -Path selftest.txt -Pattern "^Ran \d+ tests").Line
+          $verdict = (Get-Content selftest.txt | Select-Object -Last 3) -join " "
+          $size = [math]::Round((Get-Item dist\standalone\skyvision-standalone.exe).Length / 1MB, 1)
+          Write-Output "::notice title=standalone exe selftest on Windows::$line $verdict (exit $code, $size MB)"
+          if ($code -ne 0) { exit $code }
           dist\standalone\skyvision-standalone.exe info
+          $mission = dist\standalone\skyvision-standalone.exe sil --trees 25 --seed 4 --max-time 40 | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $m = $mission | ConvertFrom-Json
+          Write-Output "::notice title=standalone exe SIL mission on Windows::reached=$($m.reached) collided=$($m.collided) min_clearance_m=$($m.min_clearance_m) time_s=$($m.time_s)"
+          if (-not $m.reached -or $m.collided) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: skyvision-standalone
           path: dist/standalone/skyvision-standalone.exe
+
+  release:
+    needs: [launcher, launcher-test-windows, standalone]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir out
+          cp art/skyvision-standalone/skyvision-standalone.exe out/
+          cp art/skyvision-launcher/skyvision.exe art/skyvision-launcher/skyvision-windows-arm64.exe out/
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then TAG="build-${GITHUB_RUN_NUMBER}"; fi
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "SkyVision $TAG" \
+            --notes "skyvision-standalone.exe: Windows x64, no Python needed (built and self-tested on windows-latest).
+          skyvision.exe / skyvision-windows-arm64.exe: small launchers that use an installed Python 3.10+.
+          Unsigned: if SmartScreen warns, choose More info > Run anyway. Verify with SHA256SUMS.txt."
