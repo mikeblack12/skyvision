@@ -23,6 +23,8 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from ..mapping.material_map import hazard_distance
+
 from ..core.config import PlannerConfig
 from ..core.types import Track, Trajectory, VULNERABLE_CLASSES
 from ..mapping.voxel_map import VoxelMap
@@ -43,6 +45,8 @@ class PlannerInput:
     cost_to_go: Optional[Callable[[np.ndarray], np.ndarray]] = None
     final_goal: np.ndarray | None = None
     route: list[np.ndarray] | None = None   # global route (world points) for curved primitives
+    # material hazards (x, y, z, extra clearance): people, metal. Keep `extra` more room from these.
+    hazards: np.ndarray | None = None
 
 
 class LocalPlanner:
@@ -179,6 +183,8 @@ class LocalPlanner:
         if self.hard_clearance is not None:
             inflate = max(inflate, self.hard_clearance)
         dist = vmap.distance(P)
+        if inp.hazards is not None and len(inp.hazards):
+            dist = np.minimum(dist, hazard_distance(P, inp.hazards))
         if np.any(dist < inflate):
             traj.feasible, traj.cost = False, float("inf")
             return traj

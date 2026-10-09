@@ -69,26 +69,31 @@ class CBFSafetyFilter:
         self.last_active = False
         self.last_min_h = float("inf")
 
-    def obstacle_constraints(self, position: np.ndarray, points: np.ndarray) -> list[HalfPlane]:
+    def obstacle_constraints(self, position: np.ndarray, points: np.ndarray,
+                             extra_margin: np.ndarray | None = None) -> list[HalfPlane]:
+        """`extra_margin` (per point, m) widens the barrier for hazard
+        materials (people, metal); the base margin is never reduced."""
         if points is None or len(points) == 0:
             return []
         rel = position[None] - points
         d = np.linalg.norm(rel, axis=1)
-        near = d < self.influence
+        ex = np.zeros(len(points)) if extra_margin is None else np.maximum(np.asarray(extra_margin, float), 0.0)
+        near = d - ex < self.influence
         if not np.any(near):
             return []
-        pts, rel, d = points[near], rel[near], d[near]
-        # voxel-downsample, keeping the closest point per voxel
+        pts, rel, d, ex = points[near], rel[near], d[near], ex[near]
+        # voxel-downsample, keeping the most constraining point per voxel
+        de = d - ex
         keys = np.floor(pts / self.voxel).astype(np.int64)
-        order = np.argsort(d)
+        order = np.argsort(de)
         _, first = np.unique(keys[order], axis=0, return_index=True)
         sel = order[first]
-        sel = sel[np.argsort(d[sel])][: self.max_points]
+        sel = sel[np.argsort(de[sel])][: self.max_points]
         cons = []
-        self.last_min_h = float(np.min(d[sel]) - self.d_min) if len(sel) else float("inf")
+        self.last_min_h = float(np.min(de[sel]) - self.d_min) if len(sel) else float("inf")
         for i in sel:
             n = rel[i] / max(d[i], 1e-6)
-            h = d[i] - self.d_min
+            h = d[i] - self.d_min - ex[i]
             if h <= 0:
                 # already inside the margin: forbid any further approach and
                 # require a small retreat
@@ -99,13 +104,14 @@ class CBFSafetyFilter:
         return cons
 
     def filter(self, cmd: VelocityCommand, position: np.ndarray, obstacle_points: np.ndarray,
-               extra: list[HalfPlane] | None = None, speed_cap: float | None = None) -> VelocityCommand:
+               extra: list[HalfPlane] | None = None, speed_cap: float | None = None,
+               extra_margin: np.ndarray | None = None) -> VelocityCommand:
         u_nom = cmd.velocity.copy()
         if speed_cap is not None:
             s = np.linalg.norm(u_nom)
             if s > speed_cap:
                 u_nom *= speed_cap / s
-        cons = self.obstacle_constraints(position, obstacle_points) + list(extra or [])
+        cons = self.obstacle_constraints(position, obstacle_points, extra_margin) + list(extra or [])
         u, ok = solve_qp_projection(u_nom, cons)
         if not ok:
             u = np.zeros(3)   # infeasible constraint set: brake

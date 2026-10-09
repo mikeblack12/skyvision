@@ -24,6 +24,16 @@ class TestSIL(unittest.TestCase):
 
 
 
+class TestMaterials(unittest.TestCase):
+    def test_people_get_wider_berth_at_night(self):
+        from run_sil import hazard_scene
+        r = run(trees=25, seed=2, max_time=50.0, materials=True, conditions="night",
+                hazard_objects=hazard_scene(seed=2))
+        self.assertTrue(r["reached"] and not r["collided"], r)
+        self.assertGreater(r["min_clearance_by_material_m"]["warm_body"], 3.0)
+        self.assertLess(r["other_points_given_extra"], 0.05)
+
+
 class TestTeachAndRepeat(unittest.TestCase):
     def test_repeat_run_uses_memory_and_is_not_slower(self):
         from run_sil import repeat
@@ -36,6 +46,17 @@ class TestTeachAndRepeat(unittest.TestCase):
         self.assertGreater(second["memory_route_share"], 0.8)
         self.assertLess(second["time_s"], first["time_s"])
         self.assertGreater(second["min_tree_clearance_m"], 1.0)
+
+    def test_new_tree_on_route_detected_as_change(self):
+        from run_sil import obstacle_on_route
+        first = run(trees=30, seed=2, max_time=40.0)
+        mem = first.pop("_memory")
+        r = run(trees=30, seed=2, max_time=40.0, memory=mem, extra_obstacles=[obstacle_on_route(mem)])
+        self.assertTrue(r["reached"] and not r["collided"])
+        self.assertTrue(r["new_obstacle_detected"])
+        self.assertLess(r["new_obstacle_position_error_m"], 0.6)
+        self.assertEqual(r["false_changes"], 0)
+        self.assertGreaterEqual(r["change_reactions"], 1)
 
 
 if __name__ == "__main__":

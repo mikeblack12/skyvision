@@ -108,6 +108,104 @@ nothing is learned; repeat flights need the same local frame (same GPS/EKF
 origin). GPS-denied repeat flights would need visual relocalisation, which is
 not implemented yet.
 
+## Sorter-inspired decisions: change, material, active light
+
+An optical rice sorter makes thousands of reliable decisions a second with
+three tricks: compare every grain to a known-good reference, look at colours
+the eye cannot see (NIR), and control the lighting. SkyVision borrows all three.
+
+### 1. Change detection against the remembered map
+
+On a repeat flight, live depth returns that land in space the memory says was
+free (away from remembered obstacles, above the ground) are counted; once a
+voxel has been hit twice, neighbouring voxels are grouped into a **change**
+with a position, size and first-seen time. A remembered object only counts as
+**gone** when most of what is seen of it again is free (grazing rays that
+erode a trunk's edge are not a disappearance). If a new object sits within
+the next 25 m of the remembered route, the drone leaves the route early and
+lets the planner go around it in good time.
+
+| Test (35 m course, 30-tree forests, new tree placed on the learned route) | Result |
+| --- | --- |
+| New tree detected | 5 / 5 forests, position error 0.13–0.53 m, first seen 0.24–2.46 s into the flight |
+| False changes, unchanged world | 0 in 5 forests (was 135+ per flight before ground and edge filtering) |
+| False changes, changed world | 0 in 5 forests |
+| Early reaction vs reacting only when blocked | equal or faster in 5 / 5 (one forest 10.7 s vs 13.3 s); no collisions; safety-filter interventions fewer in 1, more in 3, equal in 1, so the early detour is not yet smoother |
+
+### 2. Spectral material classifier
+
+Each depth return gets a material from the RGB, NIR and thermal pixels at that
+point: foliage, wood, soil, concrete, metal or **warm body** (person or
+animal). The physics: living leaves are bright in NIR and dark in red, people
+are 5–15 K warmer than the air day and night, bare metal mirrors the cold sky
+in thermal. Fog is removed using each pixel's depth; at night the visible
+channels are dropped and the NIR lamp's range limit is modelled.
+
+The decision is cost-based, like a sorter's sensitivity setting: missing a
+person costs far more than a detour. `hazard_cost` is the knob. Results then
+feed safety directly:
+
+* **people / animals: +2.0 m** clearance; **metal (poles, masts): +0.6 m**;
+* the extra margin goes into the safety filter (per point), the local planner,
+  the global route and the route-memory check;
+* evidence is combined per 0.5 m cell over several looks (the sorter's
+  second look), so one noisy pixel cannot block a gap.
+
+Per-object test on held-out synthetic objects, 2–20 m range:
+
+| Condition | People given full clearance | Metal given full clearance | Other materials given unnecessary extra |
+| --- | --- | --- | --- |
+| Day | 97 % | 96 % | 25 % |
+| Night (no visible light) | 100 % | 65 % | 5 % |
+| Fog (visibility ~ 25 m) | 97 % | 90 % | 27 % |
+
+Night metal is the weak spot: painted metal at night looks like everything
+else. Sun-heated concrete looks like a person in daytime thermal, so concrete
+gets extra room (a detour, not a risk).
+
+Missions with two people and two metal poles placed 2 m beside the direct
+line (25-tree forests, 4 seeds per condition, zero collisions everywhere):
+
+| | Closest pass to a person | Closest pass to a pole | Flight time |
+| --- | --- | --- | --- |
+| Materials off | 2.04 m | 1.46 m | 9.2–18.8 s |
+| Materials on, day | 5.46 m | 1.51 m | 10.7–13.1 s |
+| Materials on, night | 3.40 m | 2.02 m | 11.5–14.2 s |
+| Materials on, fog | 5.31 m | 2.83 m | 11.5–12.1 s |
+
+Target clearance with materials on: 3.15 m from people, 1.75 m from metal.
+The simulated cameras use idealised noise and a fixed fog model, so these
+numbers show the decision logic working, not field accuracy; the classifier
+needs training on real RGB/NIR/thermal pixels from your cameras.
+
+```bash
+skyvision sil --hazards                                  # people and poles, materials off
+skyvision sil --hazards --materials --conditions night   # classifier on, at night
+```
+
+### 3. Active NIR on/off differencing
+
+Fire the NIR lamp on alternate frames, align the unlit frame to the lit one
+(phase correlation) and subtract. Sunlight and the far scene cancel; what is
+left came back from our lamp, so it is near. A Hessian ridge filter, grouped
+by orientation, then finds long thin lines: **wires**. Range follows from
+the return strength (1/r²); the safety layer uses the near end of that
+interval.
+
+Synthetic test: a 1.2 px wire painted exactly the brightness of the overcast
+sky behind it (invisible to a normal camera):
+
+| Wire distance | 2 m | 3 m | 4 m | 5 m | 6 m |
+| --- | --- | --- | --- | --- | --- |
+| Found with lamp differencing | 100 % | 100 % | 100 % | 85 % | 0 % |
+| Found in a normal frame | 0 % | 0 % | 0 % | 0 % | 0 % |
+
+No false wires in 40 wire-free frames. Range scales with the square root of
+lamp power. `OakDFloodToggler` drives the OAK-D Pro flood light for this; it
+is written against the DepthAI API but **not yet run on a camera**. The
+reference implementation takes ~0.7 s per 320×240 frame in NumPy, so it needs
+a GPU or C port before it runs at frame rate.
+
 ## Repository map
 
 | Path | What it does | Spec section |
@@ -122,6 +220,9 @@ not implemented yet.
 | `skyvision/perception/tracker.py` | 3D Kalman tracker, Mahalanobis gating, Hungarian assignment | Tracking |
 | `skyvision/models/` | **PyTorch** fusion network (gated cross-modal attention, modality dropout, depth/seg/det heads, LoRA), losses, dataset with synthetic degradations, trainer with replay + distillation, ONNX export | Fusion, learning |
 | `skyvision/mapping/voxel_map.py` | Log-odds voxel map, windowed ESDF, semantic cost, frontiers (CPU stand-in for nvblox) | Mapping |
+| `skyvision/mapping/change_detection.py` | New and removed objects vs the remembered map | Sorter: reference background |
+| `skyvision/perception/materials.py`, `skyvision/mapping/material_map.py` | Spectral material classifier (RGB+NIR+thermal, fog/night aware, cost-based), per-cell evidence, hazard clearances | Sorter: spectral fingerprint |
+| `skyvision/perception/active_nir.py` | NIR lamp on/off differencing, wire detection, OAK-D flood-light toggler | Sorter: controlled lighting |
 | `skyvision/planning/speed_governor.py` | Speed cap from live sensing range | Speed follows sensing |
 | `skyvision/planning/global_planner.py` | Dijkstra cost-to-go field + route | Global route |
 | `skyvision/planning/local_planner.py` | Risk-aware primitive + route-following planner, CVaR on agent predictions | Local trajectory |
@@ -204,12 +305,12 @@ Be clear about what has and has not been exercised before anything flies.
 
 | Component | Status |
 | --- | --- |
-| Core, calibration, perception (NumPy), mapping, planning, safety, supervisor, fixed-wing maths, learning utilities, logger, tools | **Unit-tested** (51 tests) |
+| Core, calibration, perception (NumPy), mapping, planning, safety, supervisor, fixed-wing maths, learning utilities, logger, tools, change detection, material classifier, NIR differencing | **Unit-tested** (`skyvision selftest`) |
 | Full loop: map → global + local planning → MPC → geofence + CBF → simulated vehicle | **SIL-tested**: 14/14 missions (12 random 45-tree forests + 2 fault cases) reached the goal, zero collisions, worst clearance 1.33 m |
 | Same loop against **PX4 SITL** (EKF2, controllers, failsafes) via the MAVLink adapter | **Tested** (SIH physics): 4/4 missions incl. depth blackout and companion crash; see table above |
 | PyTorch fusion network, losses, trainer, PPO | Written and statically checked; **not executed here** (PyTorch was not installable in the build sandbox). `tests/test_models.py` runs automatically once torch is installed: run it first. |
 | PX4 MAVLink adapter | **Tested against PX4 SITL** (arming, offboard, fence upload, params, failsafe) |
-| TensorRT runner, ROS 2 node, ArduPilot adapter, DJI PSDK adapter, Gazebo/QGC script | Written against the documented APIs; **not yet run** (needs hardware, GPU/display or the vendor SDK). The DJI adapter also needs a small native PSDK bridge. |
+| TensorRT runner, ROS 2 node, ArduPilot adapter, DJI PSDK adapter, Gazebo/QGC script, OAK-D flood-light toggler | Written against the documented APIs; **not yet run** (needs hardware, GPU/display or the vendor SDK). The DJI adapter also needs a small native PSDK bridge. |
 | Trained weights | **None included.** Train with `skyvision/models/train.py` on your paired data. |
 
 The NumPy stereo matcher, voxel map and linear MPC are portable reference

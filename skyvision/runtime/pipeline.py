@@ -16,6 +16,9 @@ import numpy as np
 
 from ..core.config import Config
 from ..core.types import Detection3D, HealthReport, IntegrityLevel, Trajectory, VelocityCommand
+from ..mapping.change_detection import ChangeDetector
+from ..mapping.material_map import MaterialMap
+from ..perception.materials import MaterialClassifier
 from ..mapping.voxel_map import VoxelMap
 from ..perception.tracker import Tracker3D
 from ..planning.exploration import Breadcrumbs, Explorer
@@ -85,6 +88,21 @@ class Autonomy:
         self.memory_ref: RouteReference | None = None
         self.memory_follower: MemoryFollower | None = None
         self.flown: list[np.ndarray] = []
+        self.changes: ChangeDetector | None = None
+        self.early_change_reaction = True     # react to changes seen ahead, not only when blocked
+        self.change_lookahead_m = 25.0
+        self.change_reactions = 0
+        self._change_hold = False
+        self._last_disappeared_scan = -1e9
+        # spectral materials (optional): per-point extra clearance for people / metal
+        self.materials: MaterialMap | None = None
+        self.raw_extra: np.ndarray | None = None
+        self.hazards = np.zeros((0, 4))
+        self._last_prune = -1e9
+
+    def enable_materials(self, classifier: MaterialClassifier, ground_z: float | None = None) -> MaterialMap:
+        self.materials = MaterialMap(classifier, ground_z=ground_z)
+        return self.materials
 
     # -------------------------------------------------------- route memory
     def use_memory(self, mem: RouteMemory, opt: OptimizerConfig | None = None) -> RouteReference:
@@ -96,7 +114,24 @@ class Autonomy:
                                      min_clearance=self.planner.hard_clearance + 0.15)
         self.memory_ref = optimise_route(mem, self.map, opt)
         self.memory_follower = MemoryFollower(self.memory_ref)
+        self.changes = ChangeDetector.from_snapshot(self.map, mem.map_snapshot)
         return self.memory_ref
+
+    def _change_ahead(self, pos: np.ndarray) -> bool:
+        """Is something NEW (not in memory) close to the route in the next
+        `change_lookahead_m`? Then leave the remembered route now and let the
+        normal planner, which sees the new object in the live map, go around
+        it early instead of discovering it when the 3 s check fails."""
+        if self.changes is None or not self.early_change_reaction or not self.changes.appeared():
+            return False
+        ref, f = self.memory_ref, self.memory_follower
+        s0, lateral = ref.locate(pos, near_s=f.s_now)
+        if lateral <= f.rejoin:
+            f.s_now = s0
+        ahead = ref.points[(ref.s >= f.s_now) & (ref.s <= f.s_now + self.change_lookahead_m)]
+        if not len(ahead):
+            return False
+        return bool(self.changes.near_route(ahead, self.planner.hard_clearance + 0.5))
 
     def remember(self, run_time: float, anchor: dict | None = None) -> RouteMemory:
         """Memory to save after a SUCCESSFUL run (first run or an update)."""
@@ -120,8 +155,18 @@ class Autonomy:
     def perception_update(self, stamp: float, sensor_origin: np.ndarray, points_world: np.ndarray,
                           detections: list[Detection3D], health: HealthReport,
                           semantic_cost: np.ndarray | None = None,
-                          free_endpoints: np.ndarray | None = None) -> None:
+                          free_endpoints: np.ndarray | None = None,
+                          material_posterior: np.ndarray | None = None) -> None:
+        """`material_posterior` (N, n_materials), aligned with `points_world`,
+        comes from perception.materials.MaterialClassifier.posterior."""
         self.raw_points = points_world
+        self.raw_extra = None
+        if self.materials is not None and material_posterior is not None and len(points_world):
+            self.raw_extra = self.materials.update(stamp, points_world, material_posterior)
+            if stamp - self._last_prune >= 1.0:
+                self.materials.prune(stamp)
+                self._last_prune = stamp
+            self.hazards = self.materials.hazards()
         static = points_world
         if len(points_world) > 4000:   # bound integration cost
             idx = np.random.default_rng(int(stamp * 1000)).choice(len(points_world), 4000, replace=False)
@@ -129,6 +174,11 @@ class Autonomy:
             semantic_cost = None if semantic_cost is None else semantic_cost[idx]
         self.map.set_focus(sensor_origin)
         self.map.integrate(sensor_origin, static, semantic_cost, free_endpoints)
+        if self.changes is not None:
+            self.changes.update(stamp, points_world)
+            if stamp - self._last_disappeared_scan >= 1.0:
+                self.changes.scan_disappeared(stamp)
+                self._last_disappeared_scan = stamp
         st = self.vehicle.state()
         self.tracker.update(detections, stamp, ego_pos=st.position)
         prev_level = self.supervisor.level
@@ -170,12 +220,19 @@ class Autonomy:
             self.flown.append(st.position.copy())
         cap = self._speed_cap()
         # remembered route: follow it while the next seconds are clear in the LIVE world
-        if (self.memory_follower is not None and self.goal is not None and goal is self.goal
+        change_ahead = False
+        if self.memory_follower is not None:
+            change_ahead = self._change_ahead(st.position)
+            if change_ahead and not self._change_hold:
+                self.change_reactions += 1
+            self._change_hold = change_ahead
+        if (self.memory_follower is not None and self.goal is not None and goal is self.goal and not change_ahead
                 and (d is None or d.action in (Action.CONTINUE, Action.SLOW))):
             tr = self.memory_follower.trajectory(st.position, st.velocity, cap, stamp)
             if tr is not None and self.memory_follower.validate(tr, self.map, self.planner.hard_clearance,
                                                                  self.tracker.confirmed(),
-                                                                 self.cfg.planner.clearance_people):
+                                                                 self.cfg.planner.clearance_people,
+                                                                 hazards=self.hazards):
                 self.trajectory = tr
                 self.planner.last_best = None
                 self.telemetry.plan_label = tr.label
@@ -183,6 +240,7 @@ class Autonomy:
                 return tr
         # global route (2 Hz) -> intermediate goal for the local planner
         if stamp - self._last_global >= self.global_period:
+            self.global_planner.hazards = self.hazards
             self.global_planner.plan(st.position, goal)
             self._last_global = stamp
         final_goal = goal
@@ -190,7 +248,7 @@ class Autonomy:
         ctg = self.global_planner.cost_to_go if self.global_planner.ctg is not None else None
         inp = PlannerInput(st.position, st.velocity, goal, cap, self.tracker.confirmed(),
                            prev_velocity_cmd=self.prev_cmd, cost_to_go=ctg, final_goal=final_goal,
-                           route=self.global_planner.path or None)
+                           route=self.global_planner.path or None, hazards=self.hazards)
         self.trajectory = self.planner.plan(inp, self.map, t_now=stamp)
         self.telemetry.plan_label = self.trajectory.label or ""
         self.telemetry.speed_cap = cap
@@ -241,7 +299,8 @@ class Autonomy:
         if self.geofence is not None:
             extra = self.geofence.constraints(st.position, st.position_sigma())
         safe = self.cbf.filter(nominal, st.position, self.raw_points, extra=extra,
-                               speed_cap=max(self._speed_cap(), 0.0) if nominal.source == "mpc" else None)
+                               speed_cap=max(self._speed_cap(), 0.0) if nominal.source == "mpc" else None,
+                               extra_margin=self.raw_extra)
         if self.cbf.last_active and self.logger is not None:
             self.logger.trigger(stamp, ["cbf_intervened"], {"nominal": nominal.velocity.tolist()})
         self.vehicle.send_velocity(safe)

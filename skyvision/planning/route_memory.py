@@ -367,9 +367,13 @@ class MemoryFollower:
         return tr
 
     def validate(self, tr: Trajectory, vmap: VoxelMap, hard_clearance: float, tracks: list,
-                 people_clearance: float = 5.0) -> bool:
-        """The next few seconds must be clear in the LIVE map and of tracked agents."""
+                 people_clearance: float = 5.0, hazards: np.ndarray | None = None) -> bool:
+        """The next few seconds must be clear in the LIVE map, of tracked agents
+        and of material hazards (each with its own extra clearance)."""
         ok = bool(np.all(vmap.distance(tr.positions) >= hard_clearance))
+        if ok and hazards is not None and len(hazards):
+            from ..mapping.material_map import hazard_distance
+            ok = bool(np.all(hazard_distance(tr.positions, hazards) >= hard_clearance))
         if ok and tracks:
             t = (np.arange(1, len(tr.positions) + 1) * tr.dt)[:, None]
             for trk in tracks:

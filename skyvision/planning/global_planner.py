@@ -34,6 +34,7 @@ class GlobalPlanner:
         self.ctg: np.ndarray | None = None       # (nx, ny) metres to goal, inf = unreachable
         self.res = vmap.res * downsample
         self._goal_z = 0.0
+        self.hazards: np.ndarray | None = None   # (N,4) x,y,z,extra clearance (material hazards)
 
     def _grid(self, z: float) -> tuple[np.ndarray, np.ndarray]:
         m = self.map
@@ -50,6 +51,19 @@ class GlobalPlanner:
         if r > 0 and occ.any():
             yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
             occ = ndimage.binary_dilation(occ, structure=(xx ** 2 + yy ** 2) <= r * r)
+        hz = self.hazards
+        if hz is not None and len(hz):
+            hz = hz[np.abs(hz[:, 2] - z) <= self.band + hz[:, 3] + self.inflate]
+            if len(hz):
+                cx = self.map.origin[0] + (np.arange(nx) + 0.5) * self.res
+                cy = self.map.origin[1] + (np.arange(ny) + 0.5) * self.res
+                for x, y, _, e in hz:
+                    rr = self.inflate + e
+                    ix = np.flatnonzero(np.abs(cx - x) <= rr)
+                    iy = np.flatnonzero(np.abs(cy - y) <= rr)
+                    if len(ix) and len(iy):
+                        sub = (cx[ix, None] - x) ** 2 + (cy[None, iy] - y) ** 2 <= rr * rr
+                        occ[np.ix_(ix, iy)] |= sub
         return occ, known
 
     def _cell(self, p: np.ndarray, shape) -> tuple[int, int]:

@@ -22,6 +22,7 @@ class Cylinder:
     y: float
     radius: float
     height: float
+    material: str = "wood"      # spectral material seen by the cameras (perception.materials)
 
 
 @dataclass
@@ -156,13 +157,15 @@ class SimVehicle(VehicleInterface):
         dirs = np.stack([np.cos(P) * np.cos(Y), np.cos(P) * np.sin(Y), np.sin(P)], -1).reshape(-1, 3)
         o = self.p
         t_hit = np.full(len(dirs), np.inf)
+        which = np.full(len(dirs), -2)          # -2 nothing, -1 ground, i = cylinder i
         # ground plane
         down = dirs[:, 2] < -1e-6
         t_hit[down] = (self.world.ground_z - o[2]) / dirs[down, 2]
+        which[down] = -1
         # vertical cylinders (2D ray-circle intersection, then height check)
         dxy = dirs[:, :2]
         a = np.einsum("ij,ij->i", dxy, dxy) + 1e-12
-        for c in self.world.cylinders:
+        for ci, c in enumerate(self.world.cylinders):
             oc = o[:2] - np.array([c.x, c.y])
             if np.linalg.norm(oc) - c.radius > max_range:
                 continue
@@ -176,7 +179,9 @@ class SimVehicle(VehicleInterface):
             z = np.full_like(t, -1.0)
             z[fin] = o[2] + t[fin] * dirs[fin, 2]
             t = np.where(fin & (z >= 0) & (z <= c.height), t, np.inf)
-            t_hit = np.minimum(t_hit, t)
+            closer = t < t_hit
+            which[closer] = ci
+            t_hit = np.where(closer, t, t_hit)
         hit = np.isfinite(t_hit) & (t_hit <= max_range)
         keep = np.ones(len(hit), dtype=bool)
         if dropout > 0:
@@ -186,7 +191,43 @@ class SimVehicle(VehicleInterface):
         t_meas = t_hit[hit] * (1 + self.rng.normal(0, noise, hit.sum()))
         pts = o + dirs[hit] * t_meas[:, None] + self.drift
         free = o + dirs[miss] * max_range + self.drift
+        # what each hit belongs to and its true range (for the simulated spectral cameras)
+        self.last_hit_ids = which[hit]
+        self.last_hit_ranges = t_hit[hit]
         return pts, free
+
+
+class SpectralCamera:
+    """Simulated RGB + NIR + thermal pixels for the depth returns of the last
+    scan: each world object gets its own material appearance (drawn once),
+    then range, fog and darkness are applied (perception.materials.render_pixels)."""
+
+    def __init__(self, world: World, conditions, seed: int = 0, ground_material: str = "soil"):
+        from ..perception import materials as M
+        self.M = M
+        self.world = world
+        self.cond = conditions
+        self.rng = np.random.default_rng(seed + 7919)
+        self.ground_material = ground_material
+        self._obj: dict[int, tuple] = {}
+
+    def _appearance(self, oid: int):
+        if oid not in self._obj:
+            name = self.ground_material if oid < 0 else self.world.cylinders[oid].material
+            self._obj[oid] = (name, self.M.sample_material_object(name, self.cond.time_of_day, self.rng))
+        return self._obj[oid]
+
+    def observe(self, ids: np.ndarray, ranges: np.ndarray) -> np.ndarray:
+        raw = np.empty((len(ids), 4))
+        for oid in np.unique(ids):
+            sel = ids == oid
+            name, app = self._appearance(int(oid))
+            raw[sel] = self.M.render_pixels(name, int(sel.sum()), ranges[sel], self.cond, self.rng, obj=app)
+        return raw
+
+    def truth(self, ids: np.ndarray) -> np.ndarray:
+        """True material index per hit (for scoring)."""
+        return np.array([self.M.INDEX[self._appearance(int(i))[0]] for i in ids], int)
 
 
 class VirtualDepthSensor:

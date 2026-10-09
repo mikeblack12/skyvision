@@ -221,16 +221,10 @@ class VoxelMap:
         return {"origin": self.origin.copy(), "res": float(self.res), "shape": self.shape.copy(),
                 "occupied": np.packbits(self.occupied.ravel()), "observed": np.packbits(self.observed.ravel())}
 
-    def apply_prior(self, snap: dict, free_logodds: float = -0.8, occupied_logodds: float = 2.5) -> int:
-        """Load a remembered map as a prior.
-
-        Remembered-free space gets only a weak free belief (-0.8): two live
-        hits turn it occupied, so a NEW obstacle on a remembered route shows
-        up in the map within ~2 frames (the safety filter reacts to raw depth
-        immediately anyway). Remembered obstacles start confidently occupied.
-        Live observations override the prior in both directions.
-        Grids must share resolution; origins may differ by whole voxels.
-        Returns the number of voxels set."""
+    def aligned_prior(self, snap: dict) -> tuple[np.ndarray, np.ndarray]:
+        """A remembered snapshot re-indexed onto THIS map's grid:
+        (remembered occupied, remembered observed), both bool, this map's shape.
+        Grids must share resolution; origins may differ by whole voxels."""
         if abs(float(snap["res"]) - self.res) > 1e-9:
             raise ValueError("remembered map has a different resolution")
         shape = np.asarray(snap["shape"], int)
@@ -241,23 +235,34 @@ class VoxelMap:
         off = np.round(off_f).astype(int)
         if np.any(np.abs(off_f - off) > 1e-3):
             raise ValueError("remembered map is not voxel-aligned with this map")
-        # overlap of the two grids, in each grid's index space
+        out_occ = np.zeros(self.shape, bool)
+        out_obs = np.zeros(self.shape, bool)
         lo_dst = np.maximum(off, 0)
         hi_dst = np.minimum(off + shape, self.shape)
         if np.any(hi_dst <= lo_dst):
-            return 0
-        lo_src = lo_dst - off
-        hi_src = hi_dst - off
+            return out_occ, out_obs
         d = tuple(slice(a, b) for a, b in zip(lo_dst, hi_dst))
-        s_ = tuple(slice(a, b) for a, b in zip(lo_src, hi_src))
-        o, b = occ[s_], obs[s_]
-        lo = self.log_odds[d]
-        known_here = self.observed[d]
+        s_ = tuple(slice(a - o, b - o) for a, b, o in zip(lo_dst, hi_dst, off))
+        out_occ[d], out_obs[d] = occ[s_], obs[s_]
+        return out_occ, out_obs
+
+    def apply_prior(self, snap: dict, free_logodds: float = -0.8, occupied_logodds: float = 2.5) -> int:
+        """Load a remembered map as a prior.
+
+        Remembered-free space gets only a weak free belief (-0.8): two live
+        hits turn it occupied, so a NEW obstacle on a remembered route shows
+        up in the map within ~2 frames (the safety filter reacts to raw depth
+        immediately anyway). Remembered obstacles start confidently occupied.
+        Live observations override the prior in both directions.
+        Returns the number of voxels set."""
+        o, b = self.aligned_prior(snap)
+        known_here = self.observed.copy()
         # never overwrite what this flight has already observed live
-        lo[:] = np.where(known_here, lo, np.where(o, occupied_logodds, np.where(b, free_logodds, lo)))
-        self.observed[d] = known_here | b
+        self.log_odds[:] = np.where(known_here, self.log_odds,
+                                    np.where(o, occupied_logodds, np.where(b, free_logodds, self.log_odds)))
+        self.observed |= b
         self._esdf = None
-        return int(b.sum())
+        return int((b & ~known_here).sum())
 
     def is_known(self, pts: np.ndarray) -> np.ndarray:
         idx = self.world_to_index(np.atleast_2d(pts))
