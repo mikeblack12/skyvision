@@ -34,6 +34,20 @@ class TestMaterials(unittest.TestCase):
         self.assertLess(r["other_points_given_extra"], 0.05)
 
 
+class TestTemperaturePatterns(unittest.TestCase):
+    def test_flyby_fewer_person_sized_detours_by_day(self):
+        from material_pass import run as flyby
+        r = flyby("day", 1)
+        snap = pat = 0
+        for o in r["objects"]:
+            if o["material"] == "warm_body":
+                self.assertTrue(o["patterns"]["protected"], o)
+            elif o["material"] != "metal":
+                snap += int(o["snapshot"]["extra_values"].get("2.0", 0) > 0)
+                pat += int(o["patterns"]["extra_values"].get("2.0", 0) > 0)
+        self.assertLess(pat, snap)
+
+
 class TestTeachAndRepeat(unittest.TestCase):
     def test_repeat_run_uses_memory_and_is_not_slower(self):
         from run_sil import repeat

@@ -174,6 +174,9 @@ line (25-tree forests, 4 seeds per condition, zero collisions everywhere):
 | Materials on, fog | 5.31 m | 2.83 m | 11.5–12.1 s |
 
 Target clearance with materials on: 3.15 m from people, 1.75 m from metal.
+(These figures predate the sun/shade thermal model of section 4, which
+replaced the simpler one; section 4's "single temperature" column is the
+current baseline.)
 The simulated cameras use idealised noise and a fixed fog model, so these
 numbers show the decision logic working, not field accuracy; the classifier
 needs training on real RGB/NIR/thermal pixels from your cameras.
@@ -206,6 +209,76 @@ is written against the DepthAI API but **not yet run on a camera**. The
 reference implementation takes ~0.7 s per 320×240 frame in NumPy, so it needs
 a GPU or C port before it runs at frame rate.
 
+### 4. Learning from temperature patterns
+
+One thermal reading ("8 K above air") fits a person and sun-baked concrete
+alike. Where the heat comes from separates them, and that shows as a pattern
+across an object and across views:
+
+* **sun vs shade:** a person's shaded side is as warm as the sunlit side
+  (internal heat); concrete, soil and painted metal are warm only where the
+  sun hits. Sunlight per pixel comes from the sun direction, the surface
+  normal and a shadow test through the drone's own map;
+* **viewing angle:** bare metal is a mirror in thermal, so it shows cold sky
+  above eye level and warm ground below, changing as the drone moves.
+
+Each object (touching map columns) collects these readings, and every
+material is scored by how well its physics (internal heat, sun gain,
+emissivity) explains them (Bayesian marginal likelihood). One extra rule: if
+the temperature pattern alone says "person" with at least 50 % probability,
+colour cannot overrule it.
+
+Fly-by test: 65 m corridor past people, concrete pillars, metal poles, trunks
+and bushes, with real tree shadows; both methods see the same frames
+(5 layouts per condition):
+
+| Condition | Harmless objects given a person's clearance (single temperature → patterns) | People given full clearance |
+| --- | --- | --- |
+| Day | 14 → 1 of 45 | 14 → 15 of 15 |
+| Overcast | 12 → 8 of 45 | 14 → 15 of 15 |
+| Dusk (low sun) | 4 → 0 of 45 | 13 → 15 of 15 |
+| Night | 2 → 2 of 45 | 15 → 15 of 15 |
+| Fog | 12 → **18** of 45 (worse) | 15 → 15 of 15 |
+
+Metal is unchanged: bare metal was already always found; painted metal
+(5 of 8 by day, 2 of 10 at night) looks like concrete in every channel and
+needs a shape cue (thin and tall), not temperature. In fog patterns are worse,
+so `ThermalContext.recommended()` turns them off there.
+
+Missions (25-tree forests with people, poles and concrete pillars beside the
+direct line, 4 forests by day and 4 at night): with patterns 16 of 16 reached
+the goal, with single temperatures 14 of 16 (two night flights stalled beside
+a concrete pillar mistaken for a person). Zero collisions, people passed at
+3.5 m or more, flight times within about 1 s.
+
+**Thermal teacher** (`skyvision/learning/thermal_teacher.py`). Where temperature
+is sure, it labels what the colour/NIR cameras see, and ground is labelled
+soil by geometry. The colour model then gains new components for the local
+look of harmless things; people and metal are never relearned from
+self-labels. Test at a red-clay site (red soil, terracotta brick, unlike the
+training data), 3 teaching flights by day/overcast:
+
+* in held-out flights at that site, brick-pillar cells given a person's
+  clearance fell from 90 % to 28 %; people and metal unchanged; a normal
+  site unchanged;
+* **the promotion gate rejected it every time**: on the generic safety check,
+  2–4 of 400 hazard objects lost protection (red-painted poles and one person
+  whose temperature pattern was ambiguous now look like "local brick"). The
+  gate allows no drop at all in hazard protection, so the drone keeps the
+  original classifier. The shape cue for thin poles is the next step before
+  this can pass.
+
+Not built: watching heating and cooling **over time**. Within a 10–20 s pass
+surfaces barely change; it needs hovering for a minute or comparing repeat
+flights at different times of day. Sun vs shade gives the same information
+(where heat comes from) in a single pass.
+
+```bash
+skyvision sil --hazards --patterns --conditions day   # mission with temperature patterns
+python sim/material_pass.py --conditions day,night --seeds 0,1   # fly-by comparison
+python sim/teach_site.py                              # thermal teacher + promotion gate
+```
+
 ## Repository map
 
 | Path | What it does | Spec section |
@@ -223,6 +296,8 @@ a GPU or C port before it runs at frame rate.
 | `skyvision/mapping/change_detection.py` | New and removed objects vs the remembered map | Sorter: reference background |
 | `skyvision/perception/materials.py`, `skyvision/mapping/material_map.py` | Spectral material classifier (RGB+NIR+thermal, fog/night aware, cost-based), per-cell evidence, hazard clearances | Sorter: spectral fingerprint |
 | `skyvision/perception/active_nir.py` | NIR lamp on/off differencing, wire detection, OAK-D flood-light toggler | Sorter: controlled lighting |
+| `skyvision/perception/thermal_physics.py`, `thermal_patterns.py` | Thermal forward model (sun, shade, emissivity, sky/ground reflection); per-object temperature-pattern evidence | Temperature patterns |
+| `skyvision/learning/thermal_teacher.py` | Thermal self-labelling of colour/NIR pixels, site components, promotion gate | Continual learning |
 | `skyvision/planning/speed_governor.py` | Speed cap from live sensing range | Speed follows sensing |
 | `skyvision/planning/global_planner.py` | Dijkstra cost-to-go field + route | Global route |
 | `skyvision/planning/local_planner.py` | Risk-aware primitive + route-following planner, CVaR on agent predictions | Local trajectory |
@@ -305,7 +380,7 @@ Be clear about what has and has not been exercised before anything flies.
 
 | Component | Status |
 | --- | --- |
-| Core, calibration, perception (NumPy), mapping, planning, safety, supervisor, fixed-wing maths, learning utilities, logger, tools, change detection, material classifier, NIR differencing | **Unit-tested** (`skyvision selftest`) |
+| Core, calibration, perception (NumPy), mapping, planning, safety, supervisor, fixed-wing maths, learning utilities, logger, tools, change detection, material classifier, NIR differencing, temperature patterns, thermal teacher | **Unit-tested** (`skyvision selftest`) |
 | Full loop: map → global + local planning → MPC → geofence + CBF → simulated vehicle | **SIL-tested**: 14/14 missions (12 random 45-tree forests + 2 fault cases) reached the goal, zero collisions, worst clearance 1.33 m |
 | Same loop against **PX4 SITL** (EKF2, controllers, failsafes) via the MAVLink adapter | **Tested** (SIH physics): 4/4 missions incl. depth blackout and companion crash; see table above |
 | PyTorch fusion network, losses, trainer, PPO | Written and statically checked; **not executed here** (PyTorch was not installable in the build sandbox). `tests/test_models.py` runs automatically once torch is installed: run it first. |

@@ -19,6 +19,8 @@ from ..core.types import Detection3D, HealthReport, IntegrityLevel, Trajectory, 
 from ..mapping.change_detection import ChangeDetector
 from ..mapping.material_map import MaterialMap
 from ..perception.materials import MaterialClassifier
+from ..perception.thermal_patterns import (PatternModel, ThermalContext, ThermalObjects, estimate_geometry,
+                                          shadow_from_map)
 from ..mapping.voxel_map import VoxelMap
 from ..perception.tracker import Tracker3D
 from ..planning.exploration import Breadcrumbs, Explorer
@@ -100,9 +102,38 @@ class Autonomy:
         self.hazards = np.zeros((0, 4))
         self._last_prune = -1e9
 
-    def enable_materials(self, classifier: MaterialClassifier, ground_z: float | None = None) -> MaterialMap:
+    def enable_materials(self, classifier: MaterialClassifier, ground_z: float | None = None,
+                         thermal_context: ThermalContext | None = None) -> MaterialMap:
+        """Spectral materials; with `thermal_context` (sun, sky, time of day)
+        also temperature patterns. Then the posterior passed to
+        perception_update must be computed WITHOUT the thermal channel and the
+        thermal readings go in `thermal_obs`."""
         self.materials = MaterialMap(classifier, ground_z=ground_z)
+        if thermal_context is not None:
+            self.materials.patterns = ThermalObjects(PatternModel())
+            self.materials.context = thermal_context
+        self._ground_dT: float | None = None
         return self.materials
+
+    def _thermal_inputs(self, sensor_origin: np.ndarray, pts: np.ndarray, thermal_obs: np.ndarray,
+                        normals: np.ndarray) -> tuple:
+        """Sunlight and reflected temperature per point, as the drone estimates them."""
+        ctx = self.materials.context
+        y, sg = thermal_obs[:, 0], thermal_obs[:, 1]
+        gz = self.materials.ground_z
+        if gz is not None:
+            g = (pts[:, 2] < gz + self.materials.ground_band) & np.isfinite(y)
+            if g.sum() > 10:
+                m = float(np.median(y[g]))
+                self._ground_dT = m if self._ground_dT is None else 0.9 * self._ground_dT + 0.1 * m
+        ground = self._ground_dT if self._ground_dT is not None else 0.0
+        if ctx.time_of_day == "day" and ctx.clear_sky:
+            sh = shadow_from_map(pts, normals, ctx.sun_dir, self.map.occupied, self.map.origin, self.map.res)
+        else:
+            sh = np.zeros(len(pts), bool)
+        I, env = estimate_geometry(pts, normals, sensor_origin, ctx, ground, sh)
+        sigma = np.sqrt(sg ** 2 + self.materials.patterns.model.model_sigma ** 2)
+        return y, sigma, I, env
 
     # -------------------------------------------------------- route memory
     def use_memory(self, mem: RouteMemory, opt: OptimizerConfig | None = None) -> RouteReference:
@@ -156,13 +187,19 @@ class Autonomy:
                           detections: list[Detection3D], health: HealthReport,
                           semantic_cost: np.ndarray | None = None,
                           free_endpoints: np.ndarray | None = None,
-                          material_posterior: np.ndarray | None = None) -> None:
+                          material_posterior: np.ndarray | None = None,
+                          thermal_obs: np.ndarray | None = None, normals: np.ndarray | None = None) -> None:
         """`material_posterior` (N, n_materials), aligned with `points_world`,
-        comes from perception.materials.MaterialClassifier.posterior."""
+        comes from perception.materials.MaterialClassifier.posterior.
+        `thermal_obs` (N, 2) = corrected thermal reading and its sigma, and
+        `normals` (N, 3) from the depth image, feed the temperature patterns."""
         self.raw_points = points_world
         self.raw_extra = None
         if self.materials is not None and material_posterior is not None and len(points_world):
-            self.raw_extra = self.materials.update(stamp, points_world, material_posterior)
+            thermal = None
+            if self.materials.patterns is not None and thermal_obs is not None and normals is not None:
+                thermal = self._thermal_inputs(sensor_origin, points_world, thermal_obs, normals)
+            self.raw_extra = self.materials.update(stamp, points_world, material_posterior, thermal)
             if stamp - self._last_prune >= 1.0:
                 self.materials.prune(stamp)
                 self._last_prune = stamp

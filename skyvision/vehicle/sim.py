@@ -48,6 +48,38 @@ class World:
                 d = min(d, np.hypot(p[0] - c.x, p[1] - c.y) - c.radius)
         return float(d)
 
+    def normals(self, points: np.ndarray, ids: np.ndarray) -> np.ndarray:
+        """True surface normals: up for the ground, radial for cylinders."""
+        n = np.zeros((len(points), 3))
+        n[:, 2] = 1.0
+        cyl = ids >= 0
+        if cyl.any():
+            c = np.array([[self.cylinders[i].x, self.cylinders[i].y] for i in ids[cyl]])
+            v = points[cyl, :2] - c
+            v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+            n[cyl] = np.c_[v, np.zeros(len(v))]
+        return n
+
+    def shadowed(self, points: np.ndarray, normals: np.ndarray, sun_dir: np.ndarray, max_dist: float = 40.0) -> np.ndarray:
+        """Does anything block the sun for each point (exact ray-cylinder test)?"""
+        o = points + 0.02 * normals
+        d = np.asarray(sun_dir, float)
+        dxy = d[:2]
+        a = float(dxy @ dxy) + 1e-12
+        out = np.zeros(len(points), bool)
+        for c in self.cylinders:
+            oc = o[:, :2] - np.array([c.x, c.y])
+            b = 2 * oc @ dxy
+            cc = np.einsum("ij,ij->i", oc, oc) - c.radius ** 2
+            disc = b * b - 4 * a * cc
+            ok = disc >= 0
+            sq = np.sqrt(np.maximum(disc, 0))
+            t1, t2 = (-b - sq) / (2 * a), (-b + sq) / (2 * a)
+            for t in (t1, t2):
+                z = o[:, 2] + t * d[2]
+                out |= ok & (t > 1e-3) & (t < max_dist) & (z >= 0) & (z <= c.height)
+        return out
+
     @staticmethod
     def random_forest(n: int, area: tuple[float, float, float, float], seed: int = 0,
                       keep_clear: list[np.ndarray] | None = None, clear_r: float = 3.0) -> "World":
@@ -194,35 +226,77 @@ class SimVehicle(VehicleInterface):
         # what each hit belongs to and its true range (for the simulated spectral cameras)
         self.last_hit_ids = which[hit]
         self.last_hit_ranges = t_hit[hit]
+        self.last_hit_dirs = dirs[hit]
+        self.last_origin = o.copy()
         return pts, free
 
 
 class SpectralCamera:
     """Simulated RGB + NIR + thermal pixels for the depth returns of the last
-    scan: each world object gets its own material appearance (drawn once),
-    then range, fog and darkness are applied (perception.materials.render_pixels)."""
+    scan. Each world object gets its own appearance and thermal parameters
+    (drawn once). Thermal pixels follow thermal_physics with the TRUE
+    geometry: sun angle on the surface, exact shadows from the trees,
+    reflection of a sky whose real temperature differs from the drone's
+    nominal model. Range, fog and darkness are then applied
+    (perception.materials.render_pixels)."""
 
-    def __init__(self, world: World, conditions, seed: int = 0, ground_material: str = "soil"):
+    def __init__(self, world: World, conditions, seed: int = 0, ground_material: str = "soil",
+                 normal_noise_deg: float = 8.0):
         from ..perception import materials as M
-        self.M = M
+        from ..perception import thermal_physics as TP
+        self.M, self.TP = M, TP
         self.world = world
         self.cond = conditions
         self.rng = np.random.default_rng(seed + 7919)
         self.ground_material = ground_material
+        self.normal_noise = np.deg2rad(normal_noise_deg)
+        self.sky_zenith = float(self.rng.uniform(-42.0, -28.0))     # the real sky, unknown to the drone
         self._obj: dict[int, tuple] = {}
+        self.last_normals_est: np.ndarray | None = None
+        # draw every object's appearance now, in a fixed order, so two runs of the same world see the
+        # same objects whatever order the drone happens to see them in
+        for oid in range(-1, len(world.cylinders)):
+            self._appearance(oid)
 
     def _appearance(self, oid: int):
         if oid not in self._obj:
             name = self.ground_material if oid < 0 else self.world.cylinders[oid].material
-            self._obj[oid] = (name, self.M.sample_material_object(name, self.cond.time_of_day, self.rng))
+            self._obj[oid] = (name, self.M.sample_material_object(name, self.cond.time_of_day, self.rng,
+                                                                  getattr(self.cond, "site", "default")))
         return self._obj[oid]
 
-    def observe(self, ids: np.ndarray, ranges: np.ndarray) -> np.ndarray:
+    def ground_dT(self) -> float:
+        """True apparent temperature of open ground (what a mirror reflects from below)."""
+        _, app = self._appearance(-1)
+        c = self.cond
+        I = self.TP.insolation(np.array([[0, 0, 1.0]]), c.sun_dir, np.array([False]), c.time_of_day,
+                               c.clear_sky, c.sun_strength)
+        env = self.TP.sky_dT(np.array([np.deg2rad(60.0)]), c.clear_sky, self.sky_zenith)
+        return float(self.TP.apparent_dT(app[2], I, env, c.time_of_day, c.clear_sky)[0])
+
+    def observe(self, ids: np.ndarray, ranges: np.ndarray, origin: np.ndarray | None = None,
+                dirs: np.ndarray | None = None) -> np.ndarray:
+        c = self.cond
         raw = np.empty((len(ids), 4))
+        I_all = env_all = None
+        if origin is not None and dirs is not None and len(ids):
+            pts = origin[None] + dirs * ranges[:, None]
+            nrm = self.world.normals(pts, ids)
+            sh = self.world.shadowed(pts, nrm, c.sun_dir) if (c.time_of_day == "day" and c.clear_sky) \
+                else np.zeros(len(pts), bool)
+            I_all = self.TP.insolation(nrm, c.sun_dir, sh, c.time_of_day, c.clear_sky, c.sun_strength)
+            env_all = self.TP.reflect_env(dirs, nrm, self.ground_dT(), c.clear_sky, self.sky_zenith)
+            # the drone's normals come from its depth image: true normal plus noise
+            noise = self.rng.normal(0, self.normal_noise, (len(nrm), 3))
+            est = nrm + noise
+            self.last_normals_est = est / np.linalg.norm(est, axis=1, keepdims=True)
+            self.last_shadow_true = sh
         for oid in np.unique(ids):
             sel = ids == oid
             name, app = self._appearance(int(oid))
-            raw[sel] = self.M.render_pixels(name, int(sel.sum()), ranges[sel], self.cond, self.rng, obj=app)
+            raw[sel] = self.M.render_pixels(name, int(sel.sum()), ranges[sel], c, self.rng, obj=app,
+                                            I=None if I_all is None else I_all[sel],
+                                            env=None if env_all is None else env_all[sel])
         return raw
 
     def truth(self, ids: np.ndarray) -> np.ndarray:

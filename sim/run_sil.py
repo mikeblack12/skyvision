@@ -7,6 +7,7 @@
     python sim/run_sil.py --repeat 3 --block-route # ...and a new tree appears on the learned route
     python sim/run_sil.py --memory route.npz       # load memory if present, save it after success
     python sim/run_sil.py --hazards --materials --conditions night   # people/poles + spectral classifier
+    python sim/run_sil.py --hazards --patterns --conditions day      # ...plus temperature patterns
 
 Prints a JSON summary: reached, time, collisions, minimum clearance, mean
 speed, CBF interventions, integrity transitions.
@@ -28,6 +29,7 @@ from skyvision.runtime.pipeline import Autonomy  # noqa: E402
 from skyvision.planning.route_memory import RouteMemory  # noqa: E402
 from skyvision.safety.geofence import Geofence, Zone  # noqa: E402
 from skyvision.vehicle.sim import Cylinder, SimVehicle, SpectralCamera, World  # noqa: E402
+from skyvision.perception.thermal_patterns import ThermalContext  # noqa: E402
 from skyvision.perception.materials import NAMES as MAT_NAMES, EXTRA, Conditions, correct, default_classifier  # noqa: E402
 
 
@@ -35,7 +37,7 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         goal_x: float = 35.0, config: str | None = None, verbose: bool = False,
         memory: RouteMemory | None = None, extra_obstacles: list | None = None,
         early_change_reaction: bool = True, materials: bool = False, conditions: str = "day",
-        hazard_objects: list | None = None) -> dict:
+        hazard_objects: list | None = None, thermal_patterns: bool = False) -> dict:
     cfg = load_config(config)
     cfg.map.size_xy = 90.0
     cfg.map.size_z = 8.0
@@ -60,7 +62,8 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
     ref = auto.use_memory(memory) if memory is not None else None
     cond = Conditions.preset(conditions)
     if materials:
-        auto.enable_materials(_classifier(), ground_z=world.ground_z)
+        auto.enable_materials(_classifier(), ground_z=world.ground_z,
+                              thermal_context=ThermalContext.from_conditions(cond) if thermal_patterns else None)
         cam = SpectralCamera(world, cond, seed=seed)
     hz_min: dict[str, float] = {}
     mat_scores = {"hazard_pts": 0, "hazard_ok": 0, "other_pts": 0, "other_extra": 0}
@@ -87,11 +90,20 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                                   depth_valid_fraction=valid_frac,
                                   thermal_ok=not (fault == "thermal_loss" and t > 5.0))
             post = None
+            th_obs = None
             if cam is not None and len(pts):
                 ids, rng_m = veh.last_hit_ids, veh.last_hit_ranges
-                x, sg, ok = correct(cam.observe(ids, rng_m), rng_m, cond)
-                post = auto.materials.classifier.posterior(x, sg, ok, cond.time_of_day)
-            auto.perception_update(t, st.position, pts, [], health, free_endpoints=free, material_posterior=post)
+                x, sg, ok = correct(cam.observe(ids, rng_m, veh.last_origin, veh.last_hit_dirs), rng_m, cond)
+                if thermal_patterns:      # temperature enters through the object-level patterns instead
+                    ok_nt = ok.copy()
+                    ok_nt[:, 3] = False
+                    post = auto.materials.classifier.posterior(x, sg, ok_nt, cond.time_of_day)
+                    th_obs = np.c_[np.where(ok[:, 3], x[:, 3], np.nan), sg[:, 3]]
+                else:
+                    post = auto.materials.classifier.posterior(x, sg, ok, cond.time_of_day)
+            auto.perception_update(t, st.position, pts, [], health, free_endpoints=free, material_posterior=post,
+                                   thermal_obs=th_obs if (cam is not None and thermal_patterns and len(pts)) else None,
+                                   normals=cam.last_normals_est if (cam is not None and thermal_patterns) else None)
             if cam is not None and len(pts) and auto.raw_extra is not None:
                 tm = cam.truth(veh.last_hit_ids)
                 true_extra = EXTRA[tm]
@@ -190,7 +202,7 @@ def _classifier():
     return _CLASSIFIER
 
 
-def hazard_scene(goal_x: float = 35.0, seed: int = 0, lateral: float = 2.2) -> list:
+def hazard_scene(goal_x: float = 35.0, seed: int = 0, lateral: float = 2.2, concrete: bool = False) -> list:
     """People and metal poles standing next to the direct line to the goal
     (alternating sides), the situations where material-aware clearance matters."""
     rng = np.random.default_rng(seed + 31)
@@ -202,6 +214,11 @@ def hazard_scene(goal_x: float = 35.0, seed: int = 0, lateral: float = 2.2) -> l
             objs.append(Cylinder(float(x), float(y), 0.3, 1.8, material="warm_body"))
         else:
             objs.append(Cylinder(float(x), float(y), 0.08, 8.0, material="metal"))
+    if concrete:      # harmless pillars on the opposite side: a detour around them is wasted time
+        for k, x in enumerate(np.linspace(11.5, goal_x - 9.5, 3)):
+            side = -1 if k % 2 == 0 else 1
+            objs.append(Cylinder(float(x), float(side * (lateral + rng.uniform(-0.3, 0.3))), 0.35, 2.5,
+                                 material="concrete"))
     return objs
 
 
@@ -244,7 +261,9 @@ def main(argv=None) -> None:
     p.add_argument("--memory", help="route memory file: loaded if present, saved after a successful run")
     p.add_argument("--materials", action="store_true",
                    help="spectral material classifier on (extra clearance for people and metal)")
-    p.add_argument("--conditions", choices=["day", "night", "fog"], default="day",
+    p.add_argument("--patterns", action="store_true",
+                   help="with --materials: learn from temperature patterns (sun vs shade, viewing angle)")
+    p.add_argument("--conditions", choices=["day", "overcast", "dusk", "night", "fog"], default="day",
                    help="lighting / weather for the simulated RGB+NIR+thermal cameras")
     p.add_argument("--hazards", action="store_true", help="add people and metal poles next to the direct line")
     a = p.parse_args(argv)
@@ -267,7 +286,7 @@ def main(argv=None) -> None:
                                                       "new_obstacle_on_route") if k in r}))
     else:
         r = run(a.trees, a.seed, a.fault, a.max_time, config=a.config, verbose=a.verbose, memory=mem,
-                materials=a.materials, conditions=a.conditions,
+                materials=a.materials or a.patterns, conditions=a.conditions, thermal_patterns=a.patterns,
                 hazard_objects=hazard_scene(seed=a.seed) if a.hazards else None)
         final = r.pop("_memory", None)
         print(json.dumps(r, indent=2))

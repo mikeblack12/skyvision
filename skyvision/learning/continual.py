@@ -24,6 +24,8 @@ KEY_METRICS = {
     "vio_drift_pct": False,
     "mission_success": True,
     "collisions_per_100km": False,
+    "hazard_protected": True,        # material classifier: people / metal given their full clearance
+    "false_hazard_rate": False,      # material classifier: harmless surfaces given extra clearance
 }
 
 

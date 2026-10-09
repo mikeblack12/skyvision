@@ -37,6 +37,8 @@ import numpy as np
 
 FEATURES = ("R", "G", "NIR", "dT")
 
+from .thermal_physics import apparent_dT, random_geometry, sample_thermal  # noqa: E402
+
 
 @dataclass(frozen=True)
 class Material:
@@ -73,15 +75,31 @@ class Conditions:
     airlight_vis: float = 0.8
     airlight_nir: float = 0.7
     nir_illuminator_range: float = 12.0  # m, active NIR useful range at night
+    # thermal scene (perception.thermal_physics)
+    clear_sky: bool = True
+    sun_elev_deg: float = 45.0
+    sun_az_deg: float = 135.0           # from +x toward +y
+    sun_strength: float = 1.0           # weak at dawn / dusk
+    sky_zenith_dT: float = -35.0        # true zenith sky temperature minus air (clear sky)
+    site: str = "default"               # "red_clay": local soil and brick look unlike the training data
+
+    @property
+    def sun_dir(self) -> np.ndarray:
+        e, a = np.deg2rad(self.sun_elev_deg), np.deg2rad(self.sun_az_deg)
+        return np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
 
     @staticmethod
     def preset(name: str) -> "Conditions":
         if name == "day":
             return Conditions("day")
+        if name == "overcast":
+            return Conditions("day", clear_sky=False)
+        if name == "dusk":     # low, weak sun: thermal contrast between materials nearly gone
+            return Conditions("day", sun_elev_deg=6.0, sun_strength=0.25)
         if name == "night":
             return Conditions("night")
         if name == "fog":
-            return Conditions("day", fog_beta_vis=0.12, fog_beta_nir=0.09, fog_beta_lwir=0.015)
+            return Conditions("day", fog_beta_vis=0.12, fog_beta_nir=0.09, fog_beta_lwir=0.015, clear_sky=False)
         raise ValueError(name)
 
 
@@ -259,51 +277,58 @@ class MaterialClassifier:
 # default classifier). Values are typical published reflectances; each object
 # draws its own variation so a class is a spread, not a point.
 # --------------------------------------------------------------------------
-def sample_material_object(name: str, time_of_day: str, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
-    """One physical object: (mean feature vector, within-object std)."""
-    day = time_of_day == "day"
+def sample_material_object(name: str, time_of_day: str, rng: np.random.Generator, site: str = "default") -> tuple:
+    """One physical object: (mean features, within-object std, ThermalParams).
+    The thermal channel (index 3) is produced by thermal_physics from the
+    object's parameters and the pixel's sunlight / reflection geometry."""
     u = rng.uniform
+    painted = None
     if name == "foliage":
         r, g, nir = u(0.03, 0.08), u(0.07, 0.15), u(0.35, 0.55)
-        dt = u(-2.0, 1.5) if day else u(-2.5, 0.0)
     elif name == "wood":
-        r, g = u(0.10, 0.25), 0.0
+        r = u(0.10, 0.25)
         g, nir = r * u(0.8, 0.95), r * u(1.3, 1.9) + u(0.0, 0.05)
-        dt = u(0.0, 4.0) if day else u(-2.0, 0.5)
     elif name == "soil":
         r = u(0.12, 0.30)
         g, nir = r * u(0.75, 0.9), r * u(1.1, 1.4)
-        dt = u(3.0, 9.0) if day else u(-3.0, 0.0)
     elif name == "concrete":
         r = u(0.25, 0.45)
         g, nir = r * u(0.95, 1.05), r * u(1.0, 1.15)
-        dt = u(2.0, 8.0) if day else u(-1.0, 2.0)
     elif name == "metal":
-        painted = rng.random() < 0.5
+        painted = bool(rng.random() < 0.5)
         if painted:
             r = u(0.1, 0.6)
             g, nir = r * u(0.7, 1.3), r * u(0.9, 1.2)
-            dt = u(0.0, 6.0) if day else u(-3.0, -0.5)
-        else:   # bare / galvanised: low emissivity, mirrors the cold sky
+        else:   # bare / galvanised
             r = u(0.35, 0.6)
             g, nir = r * u(0.97, 1.03), r * u(0.95, 1.05)
-            dt = u(-12.0, -4.0) if day else u(-8.0, -3.0)
     elif name == "warm_body":
         r, g = u(0.05, 0.7), u(0.05, 0.7)        # any clothing colour
         nir = u(0.25, 0.65)                       # fabrics and skin are NIR-bright
-        dt = u(4.0, 14.0) if day else u(6.0, 16.0)
     else:
         raise ValueError(name)
-    within = np.array([0.02, 0.02, 0.03, 0.8])
-    return np.array([r, g, nir, dt]), within
+    if site == "red_clay" and name in ("soil", "concrete"):
+        # red laterite soil and terracotta brick: far redder and brighter than the training data
+        r = u(0.38, 0.55)
+        g, nir = r * u(0.45, 0.6), r * u(1.0, 1.2)
+    within = np.array([0.02, 0.02, 0.03, 0.5])
+    return np.array([r, g, nir, 0.0]), within, sample_thermal(name, rng, painted)
 
 
 def render_pixels(name: str, n: int, ranges: np.ndarray, cond: Conditions, rng: np.random.Generator,
-                  obj: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
+                  obj: tuple | None = None, I: np.ndarray | None = None,
+                  env: np.ndarray | None = None) -> np.ndarray:
     """Raw camera measurements [R,G,NIR,dT] (NaN = no signal) for `n` pixels of
-    one object of material `name` seen at `ranges` metres under `cond`."""
-    mean, within = obj if obj is not None else sample_material_object(name, cond.time_of_day, rng)
+    one object of material `name` seen at `ranges` metres under `cond`.
+    `I` (absorbed sunlight) and `env` (reflected sky/ground temperature) per
+    pixel come from the scene; without them a plausible random geometry is used."""
+    obj = obj if obj is not None else sample_material_object(name, cond.time_of_day, rng)
+    mean, within = obj[0], obj[1]
     rho = mean[None] + rng.normal(0, 1, (n, 4)) * within[None]
+    if len(obj) > 2:                         # physics-based thermal channel
+        if I is None or env is None:
+            I, env = random_geometry(n, rng, cond.time_of_day, cond.clear_sky, cond.sun_strength)
+        rho[:, 3] = apparent_dT(obj[2], I, env, cond.time_of_day, cond.clear_sky) + rng.normal(0, 1, n) * within[3]
     rho[:, :3] = np.clip(rho[:, :3], 0.005, 0.95)
     d = np.asarray(ranges, float)[:, None]
     t_vis, t_nir, t_lw = (np.exp(-b * d) for b in (cond.fog_beta_vis, cond.fog_beta_nir, cond.fog_beta_lwir))
@@ -321,13 +346,15 @@ def render_pixels(name: str, n: int, ranges: np.ndarray, cond: Conditions, rng: 
 
 def training_set(time_of_day: str, n_objects: int = 60, px_per_object: int = 40, seed: int = 0,
                  max_range: float = 15.0) -> tuple[np.ndarray, np.ndarray]:
-    """Labelled CORRECTED features for fitting (clear air, mixed ranges)."""
+    """Labelled CORRECTED features for fitting (clear air, mixed ranges,
+    day mixes clear and overcast skies)."""
     rng = np.random.default_rng(seed)
     cond = Conditions(time_of_day)
     Xs, ys = [], []
     for c, m in enumerate(MATERIALS):
         for _ in range(n_objects):
             r = rng.uniform(1.0, max_range, px_per_object)
+            cond.clear_sky = bool(time_of_day != "day" or rng.random() < 0.7)
             raw = render_pixels(m.name, px_per_object, r, cond, rng)
             x, s, v = correct(raw, r, cond)
             if time_of_day == "night":     # fit only on channels that exist at night; others filled with day-like values
