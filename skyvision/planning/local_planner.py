@@ -185,6 +185,12 @@ class LocalPlanner:
         dist = vmap.distance(P)
         if inp.hazards is not None and len(inp.hazards):
             dist = np.minimum(dist, hazard_distance(P, inp.hazards))
+        # already inside the clearance (pushed there by a bird escape, a gust, a late detection):
+        # allow paths that do not get closer than now, so the vehicle can climb / back out
+        d0 = float(vmap.distance(inp.position[None])[0])
+        if inp.hazards is not None and len(inp.hazards):
+            d0 = min(d0, float(hazard_distance(inp.position[None], inp.hazards)[0]))
+        inflate = min(inflate, max(d0 - 0.05, 0.0)) if d0 < inflate else inflate
         if np.any(dist < inflate):
             traj.feasible, traj.cost = False, float("inf")
             return traj

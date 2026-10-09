@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..core.config import Config
-from ..core.types import Detection3D, HealthReport, IntegrityLevel, Trajectory, VelocityCommand
+from ..core.types import Detection3D, HealthReport, IntegrityLevel, ObjectClass, Trajectory, VelocityCommand
 from ..mapping.change_detection import ChangeDetector
 from ..mapping.material_map import MaterialMap
 from ..perception.materials import MaterialClassifier
+from ..perception.lidar import MovingObjectDetector, NoiseFilter
+from ..planning.speed_governor import SpeedDecision, braking_from_rotors, max_safe_speed, suite_cap
 from ..perception.thermal_patterns import (PatternModel, ThermalContext, ThermalObjects, estimate_geometry,
                                           shadow_from_map)
 from ..mapping.voxel_map import VoxelMap
@@ -100,7 +102,126 @@ class Autonomy:
         self.materials: MaterialMap | None = None
         self.raw_extra: np.ndarray | None = None
         self.hazards = np.zeros((0, 4))
+        self.static_hazards = np.zeros((0, 4))     # e.g. wires from a survey map: never cleared by live rays
+        # all-sensor speed limit (planning.speed_governor.suite_cap); None = classic depth-range limit
+        self.sensor_status: list | None = None
+        self.required_classes: tuple = ("static",)
+        self.speed_decision: SpeedDecision | None = None
+        # rotor telemetry -> usable braking
+        self.rpm_max: float | None = None
+        self.rpm_hover: float | None = None
+        # real-time LiDAR
+        self.lidar_filter = NoiseFilter()
+        self.moving = MovingObjectDetector()
+        self.lidar_points = np.zeros((0, 3))
+        self._lidar_stamp = -1e9
+        self._pending_dets: list = []
+        self.lidar_noise_dropped = 0
+        # give way to birds and other flying animals
+        self.give_way_m = 6.0
+        self.give_way_speed = 1.5
+        self.give_way_cycles = 0
+        self.escape_cycles = 0
+        self.escape_speed = 3.5          # m/s sideways/down out of a bird's path
+        self.escape_miss_m = 2.5         # act when a bird would pass closer than this...
+        self.escape_horizon_s = 2.0      # ...within this many seconds
+        self.escape_min_z = 2.5          # m (local frame): below this an escape stays level instead of diving
         self._last_prune = -1e9
+
+    # ------------------------------------------------------------ LiDAR
+    def lidar_update(self, stamp: float, sensor_origin: np.ndarray, points: np.ndarray,
+                     free_endpoints: np.ndarray | None = None) -> None:
+        """One real-time LiDAR scan (world frame, de-skewed). Insect / dust /
+        rain returns are dropped, flying animals in known-free space become
+        tracker detections, and the clean scan feeds the map and the safety
+        filter."""
+        try:
+            keep = self.lidar_filter(points, sensor_origin)
+        except TypeError:
+            keep = self.lidar_filter(points)
+        self.lidar_noise_dropped += int((~keep).sum())
+        pts = points[keep]
+        self._pending_dets += self.moving.detect(pts, self.map, stamp)
+        self.map.set_focus(sensor_origin)
+        sub = pts if len(pts) <= 6000 else pts[np.random.default_rng(int(stamp * 1000)).choice(len(pts), 6000, False)]
+        fe = free_endpoints
+        if fe is not None and len(fe) > 6000:
+            fe = fe[np.random.default_rng(int(stamp * 1000) + 1).choice(len(fe), 6000, False)]
+        self.map.integrate(sensor_origin, sub, None, fe)
+        self.lidar_points, self._lidar_stamp = pts, stamp
+
+    def update_rotors(self, rpms, rpm_max: float, accel_norm: float) -> None:
+        """Motor speeds from ESC telemetry (PX4 ESC_STATUS / ArduPilot
+        ESC_TELEMETRY). Near-hover samples give the hover rpm, which tells how
+        much thrust is left for braking (payload, wind, air density, battery)."""
+        self.rpm_max = float(rpm_max)
+        if accel_norm < 0.7 and len(rpms):
+            m = float(np.mean(rpms))
+            self.rpm_hover = m if self.rpm_hover is None else 0.95 * self.rpm_hover + 0.05 * m
+
+    def braking(self) -> float:
+        a = self.cfg.governor.max_decel
+        if self.rpm_hover and self.rpm_max:
+            a = min(a, braking_from_rotors(self.rpm_hover, self.rpm_max))
+        return float(a)
+
+    def _give_way(self, pos: np.ndarray, vel: np.ndarray, horizon: float = 3.0) -> bool:
+        """Will a tracked flying animal pass within `give_way_m` in the next seconds?"""
+        t = np.linspace(0, horizon, 31)[:, None]
+        for tr in self.tracker.confirmed():
+            if tr.cls != ObjectClass.ANIMAL:
+                continue
+            d = np.linalg.norm((pos + vel * t) - (tr.position + tr.velocity * t), axis=1)
+            if d.min() < self.give_way_m:
+                return True
+        return False
+
+    def _escape(self, pos: np.ndarray, vel: np.ndarray) -> np.ndarray | None:
+        """Velocity out of a fast-approaching bird's path, or None. Uses tracks
+        after 2 detections (a head-on bird closes at 10+ m/s: waiting for
+        full confirmation costs metres). Moves away from where the bird will
+        pass, biased downward when there is height to spare (birds tend to climb
+        away), at `escape_speed`;
+        the safety filter still keeps the drone off static obstacles."""
+        best = None
+        for tr in self.tracker.tracks:
+            if tr.cls != ObjectClass.ANIMAL or tr.hits < 2 or np.linalg.norm(tr.velocity) < 2.0:
+                continue
+            rp, rv = tr.position - pos, tr.velocity - vel
+            vv = float(rv @ rv)
+            if vv < 1e-6:
+                continue
+            t = float(np.clip(-(rp @ rv) / vv, 0.0, self.escape_horizon_s))
+            miss = rp + rv * t
+            if np.linalg.norm(miss) < self.escape_miss_m and (-(rp @ rv) / vv) <= self.escape_horizon_s:
+                if best is None or t < best[0]:
+                    best = (t, miss, rv)
+        if best is None:
+            return None
+        _, miss, rv = best
+        away = -miss
+        # remove the component along the bird's relative motion: sidestep, not race it
+        u = rv / np.linalg.norm(rv)
+        away = away - (away @ u) * u
+        if np.linalg.norm(away) < 0.3:                       # dead centre: pick a side, and go down
+            away = np.cross(u, [0.0, 0.0, 1.0])
+            if np.linalg.norm(away) < 1e-6:
+                away = np.array([1.0, 0.0, 0.0])
+        away = away / np.linalg.norm(away)
+        if pos[2] > self.escape_min_z:
+            away = away + np.array([0.0, 0.0, -0.4])
+        else:
+            away[2] = max(away[2], 0.0)
+        return self.escape_speed * away / np.linalg.norm(away)
+
+    def set_static_hazards(self, hazards: np.ndarray) -> None:
+        """Known hazards (x, y, z, extra clearance) that must be respected even
+        when live sensors cannot see them, e.g. surveyed wires. The planners
+        keep `extra` more room, and the safety filter treats nearby ones as
+        if the depth sensor had returned them."""
+        self.static_hazards = np.asarray(hazards, float).reshape(-1, 4)
+        self.hazards = np.vstack([self.materials.hazards() if self.materials is not None else np.zeros((0, 4)),
+                                  self.static_hazards])
 
     def enable_materials(self, classifier: MaterialClassifier, ground_z: float | None = None,
                          thermal_context: ThermalContext | None = None) -> MaterialMap:
@@ -203,7 +324,7 @@ class Autonomy:
             if stamp - self._last_prune >= 1.0:
                 self.materials.prune(stamp)
                 self._last_prune = stamp
-            self.hazards = self.materials.hazards()
+            self.hazards = np.vstack([self.materials.hazards(), self.static_hazards])
         static = points_world
         if len(points_world) > 4000:   # bound integration cost
             idx = np.random.default_rng(int(stamp * 1000)).choice(len(points_world), 4000, replace=False)
@@ -217,7 +338,8 @@ class Autonomy:
                 self.changes.scan_disappeared(stamp)
                 self._last_disappeared_scan = stamp
         st = self.vehicle.state()
-        self.tracker.update(detections, stamp, ego_pos=st.position)
+        dets, self._pending_dets = list(detections) + self._pending_dets, []
+        self.tracker.update(dets, stamp, ego_pos=st.position)
         prev_level = self.supervisor.level
         self.health = health
         self.directive = self.supervisor.step(health, localized=health.vio > self.cfg.safety.vio_fail)
@@ -228,7 +350,15 @@ class Autonomy:
 
     # ------------------------------------------------------------ planning
     def _speed_cap(self) -> float:
-        cap = self.governor.cap(self.health, **self.conditions)
+        g = self.cfg.governor
+        if self.sensor_status:
+            self.speed_decision = suite_cap(self.sensor_status, self.required_classes, self.braking(),
+                                            g.latency, g.margin, g.absolute_max_speed)
+            cap = max(self.speed_decision.cap, g.min_speed)
+        else:
+            r = self.governor.effective_range(self.health, **self.conditions)
+            cap = float(min(max(max_safe_speed(r, self.braking(), g.latency, g.margin), g.min_speed),
+                            g.absolute_max_speed))
         cap *= getattr(self.vehicle.caps, "speed_cap_scale", 1.0)
         d = self.directive
         if d is not None:
@@ -256,6 +386,9 @@ class Autonomy:
         if not self.flown or np.linalg.norm(st.position - self.flown[-1]) >= 0.5:
             self.flown.append(st.position.copy())
         cap = self._speed_cap()
+        if self._give_way(st.position, st.velocity):
+            cap = min(cap, self.give_way_speed)
+            self.give_way_cycles += 1
         # remembered route: follow it while the next seconds are clear in the LIVE world
         change_ahead = False
         if self.memory_follower is not None:
@@ -332,12 +465,27 @@ class Autonomy:
             v = self.mpc.velocity_setpoint(st.position, st.velocity, self.trajectory, stamp)
             v, yaw_rate = self._heading_and_visibility(v, st.yaw)
             nominal = VelocityCommand(stamp, v, yaw_rate=yaw_rate, source="mpc")
+        esc = self._escape(st.position, st.velocity)
+        if esc is not None and (d is None or d.action not in (Action.LAND_IN_PLACE,)):
+            nominal = VelocityCommand(stamp, esc, source="bird_escape")
+            self.escape_cycles += 1
         extra = []
         if self.geofence is not None:
             extra = self.geofence.constraints(st.position, st.position_sigma())
-        safe = self.cbf.filter(nominal, st.position, self.raw_points, extra=extra,
+        pts, margins = self.raw_points, self.raw_extra
+        if len(self.lidar_points) and stamp - self._lidar_stamp < 0.3:
+            base = np.zeros(len(pts)) if margins is None else margins
+            pts = np.vstack([pts, self.lidar_points])
+            margins = np.r_[base, np.zeros(len(self.lidar_points))] if margins is not None else None
+        if len(self.static_hazards):
+            near = np.linalg.norm(self.static_hazards[:, :3] - st.position[None], axis=1) < self.cbf.influence + 3.0
+            if near.any():
+                base = np.zeros(len(pts)) if margins is None else margins
+                pts = np.vstack([pts, self.static_hazards[near, :3]])
+                margins = np.r_[base, self.static_hazards[near, 3]]
+        safe = self.cbf.filter(nominal, st.position, pts, extra=extra,
                                speed_cap=max(self._speed_cap(), 0.0) if nominal.source == "mpc" else None,
-                               extra_margin=self.raw_extra)
+                               extra_margin=margins)
         if self.cbf.last_active and self.logger is not None:
             self.logger.trigger(stamp, ["cbf_intervened"], {"nominal": nominal.velocity.tolist()})
         self.vehicle.send_velocity(safe)

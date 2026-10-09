@@ -313,15 +313,28 @@ def optimise_route(mem: RouteMemory, vmap: VoxelMap, cfg: OptimizerConfig | None
     straight = shortcut(pushed, dist, cfg.min_clearance, cfg.sample)
     band = elastic_band(straight, dist, cfg.clearance, iters=cfg.band_iters)
     band, _ = resample(band, cfg.resample)
-    smooth = relax(band, dist, cfg.min_clearance)
-    pts, s = resample(smooth, cfg.resample)
-    clear = float(np.min(dist(pts)))
-    if clear < cfg.min_clearance:
-        # the band could not open a tight spot fully: fall back to the pushed path there
-        pts, s = resample(pushed, cfg.resample)
-        clear = float(np.min(dist(pts)))
-    v = speed_profile(pts, s, cfg)
-    return RouteReference(pts, s, v, raw_len, clear)
+    # candidates: the relaxed curve (again with slightly more clearance if resampling
+    # cut a corner too close) and the pushed path itself; fly the fastest that keeps
+    # `min_clearance` everywhere. A smooth flown path often wins as is; a planned
+    # grid path (survey map) needs the smoothing.
+    cands = []
+    for extra in (0.0, 0.1, 0.2, 0.35):
+        p_, s_ = resample(relax(band, dist, cfg.min_clearance + extra), cfg.resample)
+        c_ = float(np.min(dist(p_)))
+        if c_ >= cfg.min_clearance:
+            cands.append((p_, s_, c_))
+            break
+    p_, s_ = resample(pushed, cfg.resample)
+    cands.append((p_, s_, float(np.min(dist(p_)))))
+    best = None
+    for p_, s_, c_ in cands:
+        v_ = speed_profile(p_, s_, cfg)
+        ref = RouteReference(p_, s_, v_, raw_len, c_)
+        ok = c_ >= cfg.min_clearance
+        key = (not ok, ref.nominal_time() if ok else -c_)
+        if best is None or key < best[0]:
+            best = (key, ref)
+    return best[1]
 
 
 class MemoryFollower:

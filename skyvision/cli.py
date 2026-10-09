@@ -5,6 +5,7 @@
     skyvision sar [options]              search-and-rescue scenario suite (plots + summary.json)
     skyvision px4 [options]              fly against a PX4 SITL / vehicle over MAVLink (udp 14540)
     skyvision export-world FILE [opts]   write the virtual forest as a Gazebo world
+    skyvision survey FILE.las [opts]     turn a survey LiDAR map (LAS/LAZ) into a route memory
     skyvision info                       versions and install paths
 
 Run `skyvision <command> --help` for the options of each command.
@@ -17,7 +18,7 @@ from pathlib import Path
 
 from . import __version__
 
-COMMANDS = ("selftest", "sil", "sar", "px4", "export-world", "info")
+COMMANDS = ("selftest", "sil", "sar", "px4", "export-world", "survey", "info")
 
 
 def app_root() -> Path:
@@ -98,6 +99,48 @@ def cmd_export_world(argv: list[str]) -> int:
     return 0
 
 
+def cmd_survey(argv: list[str]) -> int:
+    import argparse
+    import numpy as np
+    ap = argparse.ArgumentParser(prog="skyvision survey",
+                                 description="Import a classified survey point cloud (e.g. Phoenix LiDAR "
+                                             "LAS/LAZ export) as a route memory for the first flight.")
+    ap.add_argument("las")
+    ap.add_argument("--home", nargs=3, type=float, required=True, metavar=("E", "N", "H"),
+                    help="the drone's local-frame origin (home / EKF origin) in the survey's coordinates")
+    ap.add_argument("--yaw", type=float, default=0.0, help="deg, survey grid north -> local frame (grid convergence)")
+    ap.add_argument("--start", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"), help="local ENU, m")
+    ap.add_argument("--goal", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"), help="local ENU, m")
+    ap.add_argument("--config", help="SkyVision config YAML (map size/resolution must match the flight)")
+    ap.add_argument("--resolution", type=float, help="map voxel size, m (must equal the flight map's; default: config)")
+    ap.add_argument("--out", default="survey_route.npz")
+    a = ap.parse_args(argv)
+    from .core.config import load_config
+    from .mapping.survey_import import memory_from_survey, read_las, survey_snapshot, to_local
+    from .mapping.voxel_map import VoxelMap
+    cfg = load_config(a.config)
+    if a.resolution:
+        cfg.map.resolution = a.resolution
+    # a grid that covers start and goal with margin, voxel-aligned with the flight map
+    # (whose corners sit on multiples of the resolution) so the memory lines up in flight
+    res = cfg.map.resolution
+    lo = np.minimum(a.start[:2], a.goal[:2]) - 25.0
+    hi = np.maximum(a.start[:2], a.goal[:2]) + 25.0
+    size = float(np.ceil(max(hi - lo) / res) * res)
+    cfg.map.size_xy = size
+    origin = np.r_[np.floor(lo / res) * res, 0.0]
+    vm = VoxelMap(cfg.map, origin=origin)
+    xyz, cls = read_las(a.las)
+    local = to_local(xyz, a.home, a.yaw)
+    snap, hz = survey_snapshot(local, cls, vm)
+    mem = memory_from_survey(snap, a.start, a.goal, vm, hz, anchor={"source": "survey", "las": str(a.las),
+                                                                     "home": a.home, "yaw_deg": a.yaw})
+    out = mem.save(a.out)
+    np.save(str(out) + ".hazards.npy", hz)
+    print(f"{len(xyz)} points, {len(hz)} wire/tower hazard points; route {len(mem.path)} waypoints -> {out}")
+    return 0
+
+
 def cmd_info(argv: list[str]) -> int:
     import platform
     print(f"SkyVision {__version__}")
@@ -115,7 +158,7 @@ def cmd_info(argv: list[str]) -> int:
 
 
 DISPATCH = {"selftest": cmd_selftest, "sil": cmd_sil, "sar": cmd_sar, "px4": cmd_px4,
-            "export-world": cmd_export_world, "info": cmd_info}
+            "export-world": cmd_export_world, "survey": cmd_survey, "info": cmd_info}
 
 
 def main(argv: list[str] | None = None) -> int:

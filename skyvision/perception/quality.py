@@ -74,3 +74,13 @@ def compute_quality(img01: np.ndarray, angular_rate: float = 0.0, exposure_s: fl
     return QualityFeatures(contrast, saturation, sharpness,
                            predicted_motion_blur(angular_rate, exposure_s, focal_px),
                            min(droplet * 20.0, 1.0), available=True)
+
+
+def vibration_exposure(rpm: float, blades: int = 2, max_exposure_s: float = 0.02) -> float:
+    """Exposure that does not smear propeller vibration into the image: one
+    full vibration period (blade-pass frequency rpm/60*blades) averages out
+    to a steady image; if that is too long for motion blur, use a quarter
+    period or less so the frame is a near-still sample."""
+    f = max(rpm, 1.0) / 60.0 * blades
+    period = 1.0 / f
+    return float(period if period <= max_exposure_s else min(max_exposure_s, 0.25 * period))

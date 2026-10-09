@@ -8,6 +8,8 @@
     python sim/run_sil.py --memory route.npz       # load memory if present, save it after success
     python sim/run_sil.py --hazards --materials --conditions night   # people/poles + spectral classifier
     python sim/run_sil.py --hazards --patterns --conditions day      # ...plus temperature patterns
+    python sim/run_sil.py --cable --survey          # first flight on a survey LiDAR map, cable across the route
+    python sim/run_sil.py --lidar --birds head_on --insects 30   # real-time LiDAR, a bird, insect noise
 
 Prints a JSON summary: reached, time, collisions, minimum clearance, mean
 speed, CBF interventions, integrity transitions.
@@ -28,7 +30,8 @@ from skyvision.core.types import HealthReport  # noqa: E402
 from skyvision.runtime.pipeline import Autonomy  # noqa: E402
 from skyvision.planning.route_memory import RouteMemory  # noqa: E402
 from skyvision.safety.geofence import Geofence, Zone  # noqa: E402
-from skyvision.vehicle.sim import Cylinder, SimVehicle, SpectralCamera, World  # noqa: E402
+from skyvision.vehicle.sim import Bird, Cylinder, SimVehicle, SpectralCamera, Wire, World  # noqa: E402
+from skyvision.planning.speed_governor import SensorStatus  # noqa: E402
 from skyvision.perception.thermal_patterns import ThermalContext  # noqa: E402
 from skyvision.perception.materials import NAMES as MAT_NAMES, EXTRA, Conditions, correct, default_classifier  # noqa: E402
 
@@ -37,7 +40,10 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         goal_x: float = 35.0, config: str | None = None, verbose: bool = False,
         memory: RouteMemory | None = None, extra_obstacles: list | None = None,
         early_change_reaction: bool = True, materials: bool = False, conditions: str = "day",
-        hazard_objects: list | None = None, thermal_patterns: bool = False) -> dict:
+        hazard_objects: list | None = None, thermal_patterns: bool = False, wires: list | None = None,
+        survey: bool = False, survey_error_m: float = 0.0, survey_yaw_error_deg: float = 0.0,
+        lidar: bool = False, birds: list | None = None, insects: int = 0, lidar_filter: bool = True,
+        sensor_suite: bool = False, static_hazards: np.ndarray | None = None) -> dict:
     cfg = load_config(config)
     cfg.map.size_xy = 90.0
     cfg.map.size_z = 8.0
@@ -49,6 +55,10 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                                 clear_r=2.5)
     world.cylinders += list(extra_obstacles or [])
     world.cylinders += list(hazard_objects or [])
+    for w in (wires or []):
+        world.wires.append(w["wire"])
+        world.cylinders += w["poles"]
+    world.birds = list(birds or [])
     veh = SimVehicle(world, start, seed=seed)
     cam = None
     fence = Geofence([Zone("site", np.array([[-20, -25], [80, -25], [80, 25], [-20, 25]], float),
@@ -59,6 +69,10 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
     auto.map.mark_known_free(start - np.array([2, 2, 1.5]), start + np.array([2, 2, 1.5]))
     auto.set_goal(goal)
     auto.early_change_reaction = early_change_reaction
+    if static_hazards is not None:
+        auto.set_static_hazards(static_hazards)
+    if survey and memory is None:
+        memory = _survey_memory(world, auto, start, goal, goal_x, seed, survey_error_m, survey_yaw_error_deg)
     ref = auto.use_memory(memory) if memory is not None else None
     cond = Conditions.preset(conditions)
     if materials:
@@ -66,9 +80,19 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                               thermal_context=ThermalContext.from_conditions(cond) if thermal_patterns else None)
         cam = SpectralCamera(world, cond, seed=seed)
     hz_min: dict[str, float] = {}
+    if conditions == "night":
+        auto.conditions = {"night": True}
+    if not lidar_filter:
+        auto.lidar_filter = lambda pts: np.ones(len(pts), bool)
+    if birds:
+        auto.required_classes = ("static", "animal")
+    caps, limiters, bird_min = [], {}, float("inf")
+    bird_track_ids, true_bird_ids = set(), set()
+    exposure = {"day": 0.004, "overcast": 0.008, "dusk": 0.016, "night": 0.03, "fog": 0.008}[conditions]
     mat_scores = {"hazard_pts": 0, "hazard_ok": 0, "other_pts": 0, "other_extra": 0}
     min_new = float("inf")
     min_tree = float("inf")
+    min_wire = float("inf")
 
     dt = 0.01
     t = 0.0
@@ -77,6 +101,9 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
     n_rays = 64 * 20
     while t < max_time:
         k = int(round(t / dt))
+        if lidar and k % 10 == 0:   # 10 Hz LiDAR scans
+            lp, lf = veh.lidar_scan(insects=insects)
+            auto.lidar_update(t, veh.state().position, lp, lf)
         if k % 6 == 0:   # ~16 Hz perception
             blackout = fault == "depth_blackout" and 6.0 <= t < 8.0
             if blackout:
@@ -101,6 +128,16 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                     th_obs = np.c_[np.where(ok[:, 3], x[:, 3], np.nan), sg[:, 3]]
                 else:
                     post = auto.materials.classifier.posterior(x, sg, ok, cond.time_of_day)
+            if sensor_suite:
+                r_st = auto.governor.effective_range(health, night=conditions == "night")
+                if conditions == "fog":
+                    r_st = min(r_st, 8.0)
+                sensors = [SensorStatus("stereo camera", 16.0, 0.05, {"static": r_st, "animal": 0.6 * r_st},
+                                        frames_needed=2, exposure_s=exposure, focal_px=450.0)]
+                if lidar:
+                    fogk = 0.4 if conditions == "fog" else 1.0          # 905 nm light is scattered by fog too
+                    sensors.append(SensorStatus("LiDAR", 10.0, 0.02, {"static": 40.0 * fogk, "animal": 25.0 * fogk}))
+                auto.sensor_status = sensors
             auto.perception_update(t, st.position, pts, [], health, free_endpoints=free, material_posterior=post,
                                    thermal_obs=th_obs if (cam is not None and thermal_patterns and len(pts)) else None,
                                    normals=cam.last_normals_est if (cam is not None and thermal_patterns) else None)
@@ -122,12 +159,26 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         if k % 5 == 0:   # 20 Hz planning
             auto.plan_step(t)
         auto.control_step(t)
+        if k % 5 == 0:
+            caps.append(auto.telemetry.speed_cap)
+            if auto.speed_decision is not None:
+                key = f"{auto.speed_decision.limiting_sensor or '-'}: {auto.speed_decision.reason.split(' (')[0].split(',')[0]}"
+                limiters[key] = limiters.get(key, 0) + 1
+            for tr in auto.tracker.confirmed():
+                if int(tr.cls) == 2:      # ObjectClass.ANIMAL
+                    bird_track_ids.add(tr.track_id)
+                    if any(np.linalg.norm(tr.position - b.position(world.t)) < 2.5 for b in world.birds):
+                        true_bird_ids.add(tr.track_id)
+        if world.birds:
+            bird_min = min(bird_min, world.bird_distance(veh.p))
         cbf_count += int(auto.cbf.last_active)
         veh.step(dt)
         speeds.append(np.linalg.norm(veh.v))
         min_tree = min(min_tree, world.obstacle_distance(veh.p))
         for c in (extra_obstacles or []):
             min_new = min(min_new, float(np.hypot(veh.p[0] - c.x, veh.p[1] - c.y) - c.radius))
+        for w in world.wires:
+            min_wire = min(min_wire, w.distance(veh.p))
         for c in (hazard_objects or []):
             dd = float(np.hypot(veh.p[0] - c.x, veh.p[1] - c.y) - c.radius) if veh.p[2] <= c.height else \
                 float(np.hypot(max(np.hypot(veh.p[0] - c.x, veh.p[1] - c.y) - c.radius, 0), veh.p[2] - c.height))
@@ -156,6 +207,21 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         "fault": fault,
         "used_memory": memory is not None,
     }
+    if sensor_suite or lidar:
+        out["mean_speed_cap_mps"] = round(float(np.mean(caps)), 2) if caps else None
+        out["speed_limited_by"] = {k: round(v / max(len(caps), 1), 2) for k, v in sorted(limiters.items(), key=lambda x: -x[1])}
+    if lidar:
+        out["lidar_noise_dropped"] = auto.lidar_noise_dropped
+    if world.birds:
+        out["min_clearance_to_bird_m"] = round(bird_min, 2)
+        out["bird_tracks"] = len(bird_track_ids)
+        out["false_bird_tracks"] = len(bird_track_ids - true_bird_ids)   # never near a real bird
+        out["give_way_s"] = round(auto.give_way_cycles * 0.05, 2)
+        out["escape_s"] = round(auto.escape_cycles * 0.01, 2)
+    if world.wires:
+        out["min_clearance_to_wire_m"] = round(min_wire, 2)
+    if survey:
+        out["survey_static_hazards"] = int(len(auto.static_hazards))
     if hazard_objects:
         out["min_clearance_by_material_m"] = {k: round(v, 2) for k, v in hz_min.items()}
     if materials:
@@ -193,6 +259,47 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
 
 
 _CLASSIFIER = None
+
+# survey coordinates of the drone's home in a made-up projected CRS (UTM-like metres)
+SURVEY_HOME = np.array([512340.0, 4417820.0, 231.5])
+
+
+def bird_flyby(kind: str = "head_on", t_meet: float = 6.0, speed: float = 8.0, meet_x: float = 18.0) -> list:
+    """A bird that reaches the direct line near `meet_x` about `t_meet` s in."""
+    if kind == "head_on":
+        return [Bird(np.array([meet_x + speed * t_meet, 0.3, 2.3]), np.array([-speed, 0.0, 0.0]))]
+    if kind == "crossing":
+        return [Bird(np.array([meet_x, -speed * t_meet, 2.5]), np.array([0.0, speed, 0.0]))]
+    if kind == "flock":
+        rng = np.random.default_rng(3)
+        return [Bird(np.array([meet_x + 2 * rng.normal(), -speed * t_meet + 3 * rng.normal(), 2.2 + rng.normal(0, .5)]),
+                     np.array([0.0, speed, 0.0]), weave=0.4, period=2.0 + rng.random()) for _ in range(5)]
+    raise ValueError(kind)
+
+
+def cable_across(x: float = 18.0, half_span: float = 6.0, z: float = 2.2) -> dict:
+    """A cable strung across the route between two thin metal poles."""
+    a, b = np.array([x, -half_span, z]), np.array([x, half_span, z])
+    return {"wire": Wire(a, b), "poles": [Cylinder(x, -half_span, 0.08, z + 0.8, material="metal"),
+                                          Cylinder(x, half_span, 0.08, z + 0.8, material="metal")]}
+
+
+def _survey_memory(world, auto, start, goal, goal_x, seed, err_m, yaw_err_deg):
+    """Fly a simulated airborne survey, write it as LAS in survey coordinates,
+    and import it the way a real Phoenix (or any LAS) survey would be."""
+    import tempfile
+    from skyvision.mapping.survey_import import memory_from_survey, read_las, survey_snapshot, to_local, write_las
+    P, C = world.survey((-8.0, goal_x + 8.0, -16.0, 16.0), seed=seed)
+    f = Path(tempfile.mkdtemp()) / "survey.las"
+    write_las(f, P + SURVEY_HOME, C)
+    xyz, cls = read_las(f)
+    rng = np.random.default_rng(seed + 99)
+    origin = SURVEY_HOME + np.r_[rng.normal(0, err_m, 2) if err_m else np.zeros(2), 0.0]
+    local = to_local(xyz, origin, yaw_deg=yaw_err_deg)
+    snap, hz = survey_snapshot(local, cls, auto.map)
+    auto.set_static_hazards(hz)
+    return memory_from_survey(snap, start, goal, auto.map, hz, inflate=auto.planner.hard_clearance + 0.2)
+
 
 
 def _classifier():
@@ -266,12 +373,23 @@ def main(argv=None) -> None:
     p.add_argument("--conditions", choices=["day", "overcast", "dusk", "night", "fog"], default="day",
                    help="lighting / weather for the simulated RGB+NIR+thermal cameras")
     p.add_argument("--hazards", action="store_true", help="add people and metal poles next to the direct line")
+    p.add_argument("--cable", action="store_true", help="a cable strung across the route (cameras cannot see it)")
+    p.add_argument("--survey", action="store_true", help="first flight uses a simulated survey LiDAR map (LAS)")
+    p.add_argument("--lidar", action="store_true", help="real-time 360 deg LiDAR (Mid-360-like) in addition to depth")
+    p.add_argument("--birds", choices=["head_on", "crossing", "flock"], help="birds crossing the route")
+    p.add_argument("--insects", type=int, default=0, help="spurious LiDAR returns per scan (insects, rain, dust)")
+    p.add_argument("--sensor-suite", action="store_true", help="speed limit from every sensor's range, rate and blur")
     a = p.parse_args(argv)
     mem = None
+    survey_hz = None
     if a.memory and Path(a.memory).exists():
         mem = RouteMemory.load(a.memory)
         want = {"frame": "sil", "trees": a.trees, "seed": a.seed}
-        if any(mem.anchor.get(k) != v for k, v in want.items()):
+        if mem.anchor.get("source") == "survey":
+            hz_file = Path(str(a.memory) + ".hazards.npy")
+            survey_hz = np.load(hz_file) if hz_file.exists() else None
+            print(f"using survey route memory from {mem.anchor.get('las')}", file=sys.stderr)
+        elif any(mem.anchor.get(k) != v for k, v in want.items()):
             print(f"note: {a.memory} was learned in a different world {mem.anchor}; ignoring it", file=sys.stderr)
             mem = None
     if a.repeat > 1 or a.block_route:
@@ -287,7 +405,10 @@ def main(argv=None) -> None:
     else:
         r = run(a.trees, a.seed, a.fault, a.max_time, config=a.config, verbose=a.verbose, memory=mem,
                 materials=a.materials or a.patterns, conditions=a.conditions, thermal_patterns=a.patterns,
-                hazard_objects=hazard_scene(seed=a.seed) if a.hazards else None)
+                hazard_objects=hazard_scene(seed=a.seed) if a.hazards else None,
+                wires=[cable_across()] if a.cable else None, survey=a.survey, lidar=a.lidar,
+                birds=bird_flyby(a.birds) if a.birds else None, insects=a.insects,
+                sensor_suite=a.sensor_suite or a.lidar, static_hazards=survey_hz)
         final = r.pop("_memory", None)
         print(json.dumps(r, indent=2))
     if a.memory and final is not None:

@@ -279,6 +279,115 @@ python sim/material_pass.py --conditions day,night --seeds 0,1   # fly-by compar
 python sim/teach_site.py                              # thermal teacher + promotion gate
 ```
 
+## Survey LiDAR, real-time LiDAR, birds and the all-sensor speed limit
+
+### Survey map (e.g. Phoenix LiDAR Systems) as the first flight's memory
+
+A survey scanner's processed, classified LAS/LAZ point cloud becomes the
+same kind of remembered map a successful flight leaves behind
+(`skyvision/mapping/survey_import.py`). The first autonomous flight then
+gets a straightened, speed-planned route through known space, and surveyed
+wires (classes 13, 14, 16) and towers (15) become standing hazards that
+live sensing cannot erase.
+
+```bash
+skyvision survey site.las --home E N H --start 0 0 2 --goal 35 0 2 --resolution 0.25 --out route.npz
+skyvision sil --trees 30 --seed 1 --cable --memory route.npz      # fly it (simulator)
+skyvision sil --cable --survey                                    # simulated survey + flight in one go
+```
+
+`--home` is the drone's local origin (home or EKF origin) in the survey's
+projected coordinates; `--yaw` corrects grid north. LAZ needs
+`pip install "laspy[lazrs]"` (plain LAS is read without it).
+
+Simulated airborne survey (50 m altitude, ±37° scan, LAS written and read
+back), 6 forests of 30 trees, first flight each time:
+
+| | Exploring (no map) | Survey, exact alignment | Survey, 0.3 m off | Survey, 1 m off | Second flight after teaching |
+| --- | --- | --- | --- | --- | --- |
+| Mean time, 35 m course | 11.5 s | **9.9 s (−14 %)** | 10.3 s (−11 %) | 12.1 s (+5 %) | 9.7 s |
+| Collisions | 0 | 0 | 0 | 0 | 0 |
+
+With a **cable strung across the route at 2.2 m** (invisible to the depth
+camera): exploring hit the cable in **4 of 6** forests; with the survey map
+all **18 of 18** flights (three alignment errors) reached the goal, at least
+1.6 m from the cable. Survey alignment must be within about 0.3 m; at 1 m
+the map misleads more than it helps. The drone followed the survey route 45-100 % of
+the time (79 % on average); where the live view disagreed with the survey,
+the live planner took over, as designed.
+
+Notes: Phoenix payloads are survey instruments (3-5 m minimum range,
+55-75 W, 2-5 kg, usually nadir-mounted), so they build the map rather than
+avoid obstacles live. A survey only vouches for space above the highest
+return, so free space under a closed canopy stays unknown. Building the
+optimiser for planned (not flown) routes also exposed a fallback that threw
+away smoothing; it now picks the fastest route that keeps clearance.
+
+### Real-time LiDAR and the all-sensor speed limit
+
+`skyvision/perception/lidar.py` adds a perception LiDAR (Livox Mid-360-like,
+360 x 59 deg, 10 Hz): a noise filter for insects, rain and dust (a return
+must have a neighbour in the same scan or near the previous scan, radius
+growing with range), moving-object detection, and a Livox SDK2 UDP driver
+(written from the protocol, **not run on a sensor**).
+
+The speed limit (`suite_cap` in `planning/speed_governor.py`) now asks every
+sensor what it can see: for each class that must be seen (obstacles; birds
+when present) the best sensor sets that class's speed from its live range,
+its frame rate (frames needed x frame time is added to the reaction time)
+and, for cameras, motion blur (an obstacle near the flight path at range R
+smears by f·v·X/R² px/s). The slowest class sets the cap, and the telemetry
+names the sensor and reason ("stereo camera: motion blur").
+
+Motor speeds (PX4 `ESC_STATUS`, ArduPilot `ESC_TELEMETRY_*`) are read, not
+commanded: the hover rpm says how much thrust is left for braking (heavy
+payload, wind, thin air), which lowers the braking value the limit uses;
+`vibration_exposure()` picks exposures that do not smear propeller
+vibration. The flight controller keeps sole control of the motors.
+
+60 m course, 8 trees, 2 layouts each:
+
+| Conditions | Stereo camera only | Stereo + LiDAR |
+| --- | --- | --- |
+| Day | 11.1-12.9 s | 11.5-12.4 s (no consistent change: the planner, not the sensing range, sets the pace) |
+| Night (30 ms exposure, 6 m camera range) | 23.3-23.4 s, limited by motion blur to 2.7 m/s | **11.5-12.4 s** |
+| Fog (8 m camera range, LiDAR 16 m) | 12.8-13.4 s | 12.5-13.0 s |
+
+Zero collisions. Bear in mind the simulated depth camera is ideal at night;
+the "stereo only" night figures are what the speed limit allows, not what
+a real camera would deliver.
+
+### Birds and insects
+
+Returns in space the map has seen empty several times, above the ground,
+grouped and bird-sized, become tracked "flying animal" detections. The drone
+then **gives way**: speed drops to 1.5 m/s while a bird's predicted path
+comes within 6 m, and if a bird would pass within 2.5 m in the next 2 s it
+sidesteps out of the bird's path (downward only when there is height to
+spare). The safety filter still keeps it off trees during the manoeuvre.
+Insects, rain and dust are removed by the LiDAR noise filter; the drone
+cannot dodge insects and does not need to, it only must not brake for them.
+
+30-tree forest, birds at 8 m/s (head-on, crossing, a flock of 5), 2 layouts each:
+
+| | Without LiDAR (depth camera only) | With LiDAR |
+| --- | --- | --- |
+| Closest bird pass | 0.27, 0.40, 0.93, 1.46, 1.72, 6.3 m | 0.77, 1.45, 1.69, 3.13, 6.53, 6.95 m |
+| Passes under 1 m | 3 of 6 | 1 of 6 (a flock) |
+| Bird strikes | 0 | 0 |
+| Flight time | 9.4-14.3 s | 10.0-17.3 s (giving way costs about 2 s) |
+| Bird tracks never near a real bird | n/a | 3 of 25 |
+
+Insect swarm (30 spurious returns per scan): with the noise filter 2 of 2
+flights reached the goal (14-20 s instead of 10-12 s); without it 0 of 2
+(the drone kept braking for insects and stalled).
+
+A head-on bird closes at 10+ m/s and the simulated LiDAR sees a 40 cm bird
+reliably only within about 10-15 m, so the margin is about a second; this is
+the hard case. Testing this found and fixed a planner trap: after an escape
+had taken the drone close to the ground, every plan started inside the
+clearance and was rejected, so it hovered there; plans that do not get
+closer are now allowed.
 ## Repository map
 
 | Path | What it does | Spec section |
@@ -298,6 +407,8 @@ python sim/teach_site.py                              # thermal teacher + promot
 | `skyvision/perception/active_nir.py` | NIR lamp on/off differencing, wire detection, OAK-D flood-light toggler | Sorter: controlled lighting |
 | `skyvision/perception/thermal_physics.py`, `thermal_patterns.py` | Thermal forward model (sun, shade, emissivity, sky/ground reflection); per-object temperature-pattern evidence | Temperature patterns |
 | `skyvision/learning/thermal_teacher.py` | Thermal self-labelling of colour/NIR pixels, site components, promotion gate | Continual learning |
+| `skyvision/mapping/survey_import.py` | LAS/LAZ survey import, georeferencing, survey map prior, wire hazards, survey-only route memory | Survey LiDAR |
+| `skyvision/perception/lidar.py` | LiDAR noise filter, moving-object (bird) detection, Livox Mid-360 UDP driver | Real-time LiDAR |
 | `skyvision/planning/speed_governor.py` | Speed cap from live sensing range | Speed follows sensing |
 | `skyvision/planning/global_planner.py` | Dijkstra cost-to-go field + route | Global route |
 | `skyvision/planning/local_planner.py` | Risk-aware primitive + route-following planner, CVaR on agent predictions | Local trajectory |
@@ -385,7 +496,7 @@ Be clear about what has and has not been exercised before anything flies.
 | Same loop against **PX4 SITL** (EKF2, controllers, failsafes) via the MAVLink adapter | **Tested** (SIH physics): 4/4 missions incl. depth blackout and companion crash; see table above |
 | PyTorch fusion network, losses, trainer, PPO | Written and statically checked; **not executed here** (PyTorch was not installable in the build sandbox). `tests/test_models.py` runs automatically once torch is installed: run it first. |
 | PX4 MAVLink adapter | **Tested against PX4 SITL** (arming, offboard, fence upload, params, failsafe) |
-| TensorRT runner, ROS 2 node, ArduPilot adapter, DJI PSDK adapter, Gazebo/QGC script, OAK-D flood-light toggler | Written against the documented APIs; **not yet run** (needs hardware, GPU/display or the vendor SDK). The DJI adapter also needs a small native PSDK bridge. |
+| TensorRT runner, ROS 2 node, ArduPilot adapter, DJI PSDK adapter, Gazebo/QGC script, OAK-D flood-light toggler, Livox Mid-360 driver, motor-rpm telemetry | Written against the documented APIs; **not yet run** (needs hardware, GPU/display or the vendor SDK). The DJI adapter also needs a small native PSDK bridge. |
 | Trained weights | **None included.** Train with `skyvision/models/train.py` on your paired data. |
 
 The NumPy stereo matcher, voxel map and linear MPC are portable reference

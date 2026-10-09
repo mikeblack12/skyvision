@@ -44,7 +44,8 @@ PX4_MODES = {
     "AUTO.TAKEOFF": (4, 2),
 }
 
-_STATE_MSGS = {"LOCAL_POSITION_NED", "ATTITUDE", "GPS_RAW_INT", "HEARTBEAT", "HOME_POSITION",
+_STATE_MSGS = {"ESC_STATUS", "ESC_TELEMETRY_1_TO_4", "ESC_TELEMETRY_5_TO_8",   # motor rpm (PX4 / ArduPilot)
+               "LOCAL_POSITION_NED", "ATTITUDE", "GPS_RAW_INT", "HEARTBEAT", "HOME_POSITION",
                "GLOBAL_POSITION_INT", "EXTENDED_SYS_STATE", "ESTIMATOR_STATUS"}
 
 
@@ -82,6 +83,8 @@ class MavlinkVehicle(VehicleInterface):
         self.local_pos_stamp = 0.0
         self.landed_state = 0
         self.statustext: collections.deque = collections.deque(maxlen=100)
+        self.motor_rpm: dict[int, float] = {}     # motor index -> rpm (needs ESC telemetry / bidirectional DShot)
+        self.motor_rpm_stamp = 0.0
 
     # ---------------------------------------------------------- connection
     def connect(self, timeout: float = 15.0) -> None:
@@ -94,7 +97,7 @@ class MavlinkVehicle(VehicleInterface):
         m = mavutil.mavlink
         for msg_id, hz in ((m.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 50), (m.MAVLINK_MSG_ID_ATTITUDE, 50),
                            (m.MAVLINK_MSG_ID_HOME_POSITION, 1), (m.MAVLINK_MSG_ID_EXTENDED_SYS_STATE, 5),
-                           (m.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 10)):
+                           (m.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 10), (291, 10)):    # 291 = ESC_STATUS
             self.command_long(m.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, 1e6 / hz, wait_ack=False)
 
     def _rx_loop(self) -> None:
@@ -138,6 +141,25 @@ class MavlinkVehicle(VehicleInterface):
                 self.home_local_enu = ned_to_enu(np.array([msg.x, msg.y, msg.z]))
             elif t == "EXTENDED_SYS_STATE":
                 self.landed_state = msg.landed_state
+            elif t == "ESC_STATUS":                              # PX4: 4 ESCs per message from `index`
+                for i, r in enumerate(msg.rpm):
+                    self.motor_rpm[msg.index + i] = float(r)
+                self.motor_rpm_stamp = time.monotonic()
+            elif t in ("ESC_TELEMETRY_1_TO_4", "ESC_TELEMETRY_5_TO_8"):   # ArduPilot
+                base = 0 if t.endswith("1_TO_4") else 4
+                for i, r in enumerate(msg.rpm):
+                    self.motor_rpm[base + i] = float(r)
+                self.motor_rpm_stamp = time.monotonic()
+
+    def rotor_rpms(self, max_age_s: float = 0.5) -> np.ndarray:
+        """Latest motor speeds (rpm) of spinning motors, empty if stale/absent.
+        Feed to Autonomy.update_rotors() with the motors' maximum rpm.
+        (Not verified against a real flight controller here.)"""
+        with self._lock:
+            if time.monotonic() - self.motor_rpm_stamp > max_age_s:
+                return np.zeros(0)
+            r = np.array([v for v in self.motor_rpm.values() if v > 0])
+        return r
 
     def wait_msg(self, types: str | list[str], timeout: float = 3.0, cond=None):
         """Next queued message of the given type(s) (optionally matching cond)."""

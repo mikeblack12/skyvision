@@ -48,6 +48,20 @@ class TestTemperaturePatterns(unittest.TestCase):
         self.assertLess(pat, snap)
 
 
+class TestSurveyAndLidar(unittest.TestCase):
+    def test_survey_map_avoids_cable_on_first_flight(self):
+        from run_sil import cable_across
+        r = run(trees=30, seed=4, max_time=40.0, wires=[cable_across()], survey=True)
+        self.assertTrue(r["reached"] and not r["collided"], r)
+        self.assertGreater(r["min_clearance_to_wire_m"], 1.0)
+        self.assertGreater(r["memory_route_share"], 0.4)
+
+    def test_lidar_drops_insects_and_flight_completes(self):
+        r = run(trees=20, seed=2, max_time=40.0, lidar=True, sensor_suite=True, insects=30)
+        self.assertTrue(r["reached"] and not r["collided"], r)
+        self.assertGreater(r["lidar_noise_dropped"], 0)
+
+
 class TestTeachAndRepeat(unittest.TestCase):
     def test_repeat_run_uses_memory_and_is_not_slower(self):
         from run_sil import repeat

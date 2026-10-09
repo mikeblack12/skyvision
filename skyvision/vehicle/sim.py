@@ -26,13 +26,55 @@ class Cylinder:
 
 
 @dataclass
+class Wire:
+    """A cable between two points (fence wire, guy wire, power line). Thin:
+    the simulated depth sensor never sees it, like real stereo at range."""
+    p0: np.ndarray
+    p1: np.ndarray
+    radius: float = 0.01
+
+    def distance(self, p: np.ndarray) -> float:
+        a, b = np.asarray(self.p0, float), np.asarray(self.p1, float)
+        t = float(np.clip(np.dot(p - a, b - a) / max(np.dot(b - a, b - a), 1e-12), 0.0, 1.0))
+        return float(np.linalg.norm(p - (a + t * (b - a))) - self.radius)
+
+
+def _ray_sphere(o: np.ndarray, d: np.ndarray, c: np.ndarray, r: float) -> np.ndarray:
+    oc = o - c[None]
+    b = np.einsum("ij,ij->i", d, oc)
+    cc = np.einsum("ij,ij->i", oc, oc) - r * r
+    disc = b * b - cc
+    t = np.where(disc >= 0, -b - np.sqrt(np.maximum(disc, 0)), np.inf)
+    return np.where(t > 0, t, np.inf)
+
+
+@dataclass
+class Bird:
+    """A flying animal: straight flight with a gentle weave."""
+    p0: np.ndarray
+    v: np.ndarray
+    radius: float = 0.2
+    weave: float = 0.6          # m amplitude across the flight direction
+    period: float = 2.5
+
+    def position(self, t: float) -> np.ndarray:
+        v = np.asarray(self.v, float)
+        side = np.array([-v[1], v[0], 0.0])
+        side /= max(np.linalg.norm(side), 1e-9)
+        return np.asarray(self.p0, float) + v * t + side * self.weave * np.sin(2 * np.pi * t / self.period)
+
+
+@dataclass
 class World:
     cylinders: list[Cylinder] = field(default_factory=list)
     ground_z: float = 0.0
+    wires: list[Wire] = field(default_factory=list)
+    birds: list[Bird] = field(default_factory=list)
+    t: float = 0.0
 
     def obstacle_distance(self, p: np.ndarray) -> float:
         """Distance to the nearest obstacle, ignoring the ground plane."""
-        d = np.inf
+        d = min([w.distance(p) for w in self.wires], default=np.inf)
         for c in self.cylinders:
             if p[2] <= c.height:
                 d = min(d, np.hypot(p[0] - c.x, p[1] - c.y) - c.radius)
@@ -41,12 +83,96 @@ class World:
                                           p[2] - c.height)))
         return float(d)
 
+    def bird_distance(self, p: np.ndarray) -> float:
+        return min([float(np.linalg.norm(p - b.position(self.t)) - b.radius) for b in self.birds], default=np.inf)
+
     def min_distance(self, p: np.ndarray) -> float:
-        d = p[2] - self.ground_z
+        d = min([p[2] - self.ground_z, self.bird_distance(p)] + [w.distance(p) for w in self.wires])
         for c in self.cylinders:
             if p[2] <= c.height:
                 d = min(d, np.hypot(p[0] - c.x, p[1] - c.y) - c.radius)
         return float(d)
+
+    def raycast(self, o: np.ndarray, d: np.ndarray, max_range: float = 200.0,
+                skip: set | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Rays with their own origins: (range, what) per ray. what: -2 none,
+        -1 ground, i cylinder i. Includes cylinder TOP discs (seen from above)."""
+        o, d = np.asarray(o, float), np.asarray(d, float)
+        t_hit = np.full(len(d), np.inf)
+        which = np.full(len(d), -2)
+        down = d[:, 2] < -1e-6
+        t_hit[down] = (self.ground_z - o[down, 2]) / d[down, 2]
+        which[down] = -1
+        dxy = d[:, :2]
+        a = np.einsum("ij,ij->i", dxy, dxy) + 1e-12
+        for ci, c in enumerate(self.cylinders):
+            if skip and ci in skip:
+                continue
+            oc = o[:, :2] - np.array([c.x, c.y])
+            b = 2 * np.einsum("ij,ij->i", dxy, oc)
+            cc = np.einsum("ij,ij->i", oc, oc) - c.radius ** 2
+            disc = b * b - 4 * a * cc
+            t = np.where(disc >= 0, (-b - np.sqrt(np.maximum(disc, 0))) / (2 * a), np.inf)
+            z = o[:, 2] + t * d[:, 2]
+            t = np.where((t > 0) & np.isfinite(t) & (z >= 0) & (z <= c.height), t, np.inf)
+            # top disc
+            tt = np.where(down, (c.height - o[:, 2]) / np.where(down, d[:, 2], -1), np.inf)
+            px = o[:, 0] + tt * d[:, 0] - c.x
+            py = o[:, 1] + tt * d[:, 1] - c.y
+            tt = np.where((tt > 0) & (px * px + py * py <= c.radius ** 2), tt, np.inf)
+            t = np.minimum(t, tt)
+            closer = t < t_hit
+            which[closer] = ci
+            t_hit = np.where(closer, t, t_hit)
+        for bi, b in enumerate(self.birds):
+            t = _ray_sphere(o, d, b.position(self.t), b.radius)
+            closer = t < t_hit
+            which[closer] = -10 - bi
+            t_hit = np.where(closer, t, t_hit)
+        t_hit[t_hit > max_range] = np.inf
+        which[~np.isfinite(t_hit)] = -2
+        return t_hit, which
+
+    def survey(self, area: tuple[float, float, float, float], altitude: float = 50.0, line_spacing: float = 10.0,
+               step: float = 0.3, scan_deg: float = 37.0, rays_per_line: int = 150, seed: int = 0,
+               wire_pts_per_m: float = 3.0, noise_frac: float = 0.002, skip_materials=("warm_body",)
+               ) -> tuple[np.ndarray, np.ndarray]:
+        """Simulated airborne survey (parallel flight lines, across-track scan).
+        Returns local-frame points and ASPRS classes. People are not in it
+        (they move); wires are sampled along their length as survey LiDAR does."""
+        rng = np.random.default_rng(seed)
+        x0, x1, y0, y1 = area
+        skip = {i for i, c in enumerate(self.cylinders) if c.material in skip_materials}
+        pts, cls = [], []
+        ang = np.deg2rad(np.linspace(-scan_deg, scan_deg, rays_per_line))
+        for y in np.arange(y0, y1 + 1e-6, line_spacing):
+            xs = np.arange(x0, x1, step)
+            O = np.repeat(np.c_[xs, np.full(len(xs), y), np.full(len(xs), altitude)], len(ang), axis=0)
+            A = np.tile(ang, len(xs)) + rng.normal(0, 0.002, len(O))
+            D = np.c_[np.zeros(len(O)), np.sin(A), -np.cos(A)]
+            t, w = self.raycast(O, D, skip=skip)
+            hit = np.isfinite(t)
+            P = O[hit] + D[hit] * (t[hit] * (1 + rng.normal(0, 0.0005, hit.sum())))[:, None]
+            c = np.full(hit.sum(), 2, np.uint8)
+            for ci in np.unique(w[hit]):
+                if ci < 0:
+                    continue
+                m = self.cylinders[ci].material
+                c[w[hit] == ci] = {"wood": 5, "foliage": 3, "concrete": 6, "metal": 15}.get(m, 1)
+            pts.append(P)
+            cls.append(c)
+        for wre in self.wires:
+            a, b = np.asarray(wre.p0, float), np.asarray(wre.p1, float)
+            n = int(np.linalg.norm(b - a) * wire_pts_per_m)
+            tt = rng.uniform(0, 1, n)
+            pts.append(a[None] + tt[:, None] * (b - a)[None] + rng.normal(0, 0.02, (n, 3)))
+            cls.append(np.full(n, 14, np.uint8))
+        P, C = np.vstack(pts), np.concatenate(cls)
+        k = int(noise_frac * len(P))       # birds, dust, multipath: classified noise by the processing software
+        if k:
+            Nz = np.c_[rng.uniform(x0, x1, k), rng.uniform(y0, y1, k), rng.uniform(1, altitude - 5, k)]
+            P, C = np.vstack([P, Nz]), np.r_[C, np.full(k, 7, np.uint8)]
+        return P, C
 
     def normals(self, points: np.ndarray, ids: np.ndarray) -> np.ndarray:
         """True surface normals: up for the ground, radial for cylinders."""
@@ -162,12 +288,35 @@ class SimVehicle(VehicleInterface):
             yr = float(np.clip(self.yaw_rate_cmd, -self.max_yaw_rate, self.max_yaw_rate))
             self.yaw = float((self.yaw + yr * self.dt + np.pi) % (2 * np.pi) - np.pi)
             self.t += self.dt
+            self.world.t = self.t
             clr = self.world.min_distance(self.p)
             self.min_clearance = min(self.min_clearance, clr)
             if clr < 0.25:   # body radius
                 self.collided = True
 
     # ------------------------------------------------------------- sensing
+    def lidar_scan(self, n_rays: int = 20000, fov_v=(-7.0, 52.0), max_range: float = 40.0, noise: float = 0.02,
+                   insects: int = 0, seed_offset: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """Mid-360-like scan: 360 deg around, -7..52 deg vertical, a different
+        (non-repetitive) set of directions every scan. `insects` adds that
+        many isolated spurious returns within 8 m (insects, drops, dust)."""
+        rng = self.rng
+        az = rng.uniform(-np.pi, np.pi, n_rays)
+        el = np.deg2rad(rng.uniform(fov_v[0], fov_v[1], n_rays))
+        dirs = np.c_[np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)]
+        o = np.broadcast_to(self.p, dirs.shape)
+        t, which = self.world.raycast(o, dirs, max_range)
+        hit = np.isfinite(t)
+        pts = self.p + dirs[hit] * (t[hit] + rng.normal(0, noise, hit.sum()))[:, None] + self.drift
+        free = self.p + dirs[~hit] * max_range + self.drift
+        if insects:
+            r = rng.uniform(0.5, 8.0, insects)
+            u = rng.normal(size=(insects, 3))
+            u /= np.linalg.norm(u, axis=1, keepdims=True)
+            pts = np.vstack([pts, self.p + u * r[:, None] + self.drift])
+        self.last_lidar_ids = np.r_[which[hit], np.full(insects, -99)]
+        return pts, free
+
     def depth_points(self, fov_h_deg: float = 90.0, fov_v_deg: float = 60.0, n_h: int = 48,
                      n_v: int = 16, max_range: float = 20.0, noise: float = 0.02,
                      dropout: float = 0.0) -> np.ndarray:
@@ -213,6 +362,11 @@ class SimVehicle(VehicleInterface):
             t = np.where(fin & (z >= 0) & (z <= c.height), t, np.inf)
             closer = t < t_hit
             which[closer] = ci
+            t_hit = np.where(closer, t, t_hit)
+        for bi, b in enumerate(self.world.birds):
+            t = _ray_sphere(np.broadcast_to(o, dirs.shape), dirs, b.position(self.world.t), b.radius)
+            closer = t < t_hit
+            which[closer] = -10 - bi
             t_hit = np.where(closer, t, t_hit)
         hit = np.isfinite(t_hit) & (t_hit <= max_range)
         keep = np.ones(len(hit), dtype=bool)
