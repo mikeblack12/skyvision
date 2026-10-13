@@ -17,10 +17,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..perception.materials import EXTRA, MATERIALS, MaterialClassifier
+from ..perception.materials import EXTRA, INDEX, MATERIALS, MaterialClassifier
 from ..perception.thermal_patterns import ThermalContext, ThermalObjects, thermal_veto
 
 TTL = np.array([m.ttl_s for m in MATERIALS])
+INDEX_WARM = INDEX["warm_body"]
 
 
 @dataclass
@@ -36,11 +37,73 @@ class MaterialMap:
     patterns: ThermalObjects | None = None
     context: ThermalContext | None = None
     solve_period: float = 0.25
+    veto_threshold: float = 0.5
     _last_solve: float = -1e9
-    _cells: dict = field(default_factory=dict)   # key -> [loglik_sum(C), weight, point(3), last_seen, extra, P]
+
+    # cell storage: a key -> row index plus dense arrays, so every per-frame update is vectorised
+    def __post_init__(self):
+        C = len(MATERIALS)
+        self._index: dict = {}
+        self._L = np.zeros((64, C))        # tempered log-likelihood sums
+        self._W = np.zeros(64)             # evidence weight
+        self._pt = np.zeros((64, 3))       # cell centre
+        self._last = np.zeros(64)          # last seen
+        self._extra = np.zeros(64)         # decided extra clearance
+        self._P = np.full((64, C), 1.0 / C)
+        self._n = 0
+        self._logprior = np.log(self.classifier.priors)
+        self._cost = self.classifier.cost_matrix()
 
     def _keys(self, pts: np.ndarray) -> np.ndarray:
         return np.floor(pts / self.cell).astype(np.int64)
+
+    def _grow(self, need: int) -> None:
+        cap = len(self._W)
+        if need <= cap:
+            return
+        new = max(need, 2 * cap)
+        for name in ("_L", "_pt", "_P"):
+            a = getattr(self, name)
+            b = np.zeros((new, a.shape[1]))
+            b[:cap] = a
+            setattr(self, name, b)
+        for name in ("_W", "_last", "_extra"):
+            a = getattr(self, name)
+            b = np.zeros(new)
+            b[:cap] = a
+            setattr(self, name, b)
+
+    def _rows_for(self, uniq: np.ndarray, stamp: float) -> np.ndarray:
+        rows = np.empty(len(uniq), dtype=np.int64)
+        fresh = []
+        for i, k in enumerate(map(tuple, uniq)):
+            r = self._index.get(k)
+            if r is None:
+                r = self._n + len(fresh)
+                self._index[k] = r
+                fresh.append((i, r))
+            rows[i] = r
+        if fresh:
+            self._grow(self._n + len(fresh))
+            fi = np.array([f[0] for f in fresh])
+            fr = np.array([f[1] for f in fresh])
+            self._L[fr] = 0.0
+            self._W[fr] = 0.0
+            self._pt[fr] = (uniq[fi] + 0.5) * self.cell
+            self._P[fr] = 1.0 / self._P.shape[1]
+            self._extra[fr] = 0.0
+            self._n += len(fresh)
+        return rows
+
+    def decide(self, P: np.ndarray) -> np.ndarray:
+        """Extra clearance for (N, C) posteriors: expected-cost class, or for an
+        unsure cell the largest clearance among its plausible materials."""
+        ex = EXTRA[np.argmin(P @ self._cost, axis=1)]
+        unsure = P.max(1) < self.classifier.confirm_prob
+        if np.any(unsure):
+            ex = ex.copy()
+            ex[unsure] = np.max(np.where(P[unsure] >= self.classifier.plausible_prob, EXTRA[None], 0.0), axis=1)
+        return ex
 
     def update(self, stamp: float, points: np.ndarray, posterior: np.ndarray,
                thermal: tuple | None = None) -> np.ndarray:
@@ -48,11 +111,9 @@ class MaterialMap:
         (from each point's CELL decision, not the single pixel).
         `thermal` = (y, sigma, I, env) per point enables temperature patterns."""
         n = len(points)
-        extra = np.zeros(n)
         if n == 0:
-            return extra
+            return np.zeros(0)
         ground_pt = np.zeros(n, bool) if self.ground_z is None else points[:, 2] < self.ground_z + self.ground_band
-        obj_ll = None
         if self.patterns is not None and thermal is not None:
             y, sg, I, env = thermal
             keep = ~ground_pt & np.isfinite(y)
@@ -61,77 +122,78 @@ class MaterialMap:
                 self.patterns.prune(stamp)
                 self.patterns.solve(self.context.regime)
                 self._last_solve = stamp
-        keys = self._keys(points)
-        uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+        uniq, inv = np.unique(self._keys(points), axis=0, return_inverse=True)
         inv = inv.ravel()
         C = posterior.shape[1]
-        logprior = np.log(self.classifier.priors)
-        loglik = np.log(np.clip(posterior, 1e-12, 1.0)) - logprior[None]   # posterior -> likelihood (up to a constant)
+        loglik = np.log(np.clip(posterior, 1e-12, 1.0)) - self._logprior[None]   # posterior -> likelihood
         psum = np.zeros((len(uniq), C))
         np.add.at(psum, inv, loglik)
         cnt = np.bincount(inv, minlength=len(uniq)).astype(float)
-        cost = self.classifier.cost_matrix()
-        cell_extra = np.zeros(len(uniq))
+        rows = self._rows_for(uniq, stamp)
+        self._L[rows] = self._L[rows] * self.decay + psum
+        self._W[rows] = self._W[rows] * self.decay + cnt
+        self._last[rows] = stamp
+        w = np.minimum(self._W[rows], self.n_eff) / np.maximum(self._W[rows], 1e-9)
+        z = self._logprior[None] + w[:, None] * self._L[rows]
+        in_ground = (self._pt[rows, 2] < self.ground_z + self.ground_band + self.cell / 2) \
+            if self.ground_z is not None else np.zeros(len(rows), bool)
+        has_obj = np.zeros(len(rows), bool)
         if self.patterns is not None:
             obj_ll = self.patterns.object_loglik(uniq[:, :2])
-        for u, k in enumerate(map(tuple, uniq)):
-            rec = self._cells.get(k)
-            if rec is None:
-                rec = [np.zeros(C), 0.0, (np.array(k) + 0.5) * self.cell, stamp, 0.0, None]
-                self._cells[k] = rec
-            rec[0] = rec[0] * self.decay + psum[u]
-            rec[1] = rec[1] * self.decay + cnt[u]
-            rec[3] = stamp
-            in_ground = self.ground_z is not None and rec[2][2] < self.ground_z + self.ground_band + self.cell / 2
-            has_obj = obj_ll is not None and not in_ground and bool(np.any(obj_ll[u] != 0))
-            P = self._post(rec, obj_ll[u] if has_obj else None)
-            rec[5] = P
-            rec[4] = self._decide(P, cost)
-            if has_obj:
-                rec[4] = max(rec[4], thermal_veto(obj_ll[u], self.classifier.priors))
-            if in_ground:
-                rec[4] = 0.0
-            cell_extra[u] = rec[4]
-        extra = cell_extra[inv]
-        if self.ground_z is not None:
-            extra[points[:, 2] < self.ground_z + self.ground_band] = 0.0
+            has_obj = ~in_ground & np.any(obj_ll != 0, axis=1)
+            z[has_obj] += obj_ll[has_obj]
+        z -= z.max(1, keepdims=True)
+        P = np.exp(z)
+        P /= P.sum(1, keepdims=True)
+        self._P[rows] = P
+        ex = self.decide(P)
+        if np.any(has_obj):        # thermal veto: a warm body by temperature pattern alone keeps its clearance
+            zt = obj_ll[has_obj] + self._logprior[None]
+            pt = np.exp(zt - zt.max(1, keepdims=True))
+            pt /= pt.sum(1, keepdims=True)
+            iw = INDEX_WARM
+            veto = pt[:, iw] >= self.veto_threshold
+            ex_h = ex[has_obj]
+            ex_h[veto] = np.maximum(ex_h[veto], EXTRA[iw])
+            ex[has_obj] = ex_h
+        ex[in_ground] = 0.0
+        self._extra[rows] = ex
+        extra = ex[inv]
+        extra[ground_pt] = 0.0
         return extra
 
-    def _post(self, rec, extra_ll: np.ndarray | None = None) -> np.ndarray:
-        w = min(rec[1], self.n_eff) / max(rec[1], 1e-9)
-        z = np.log(self.classifier.priors) + w * rec[0]
-        if extra_ll is not None:
-            z = z + extra_ll
-        z -= z.max()
-        p = np.exp(z)
-        return p / p.sum()
-
-    def _decide(self, P: np.ndarray, cost: np.ndarray) -> float:
-        c = int(np.argmin(P @ cost))
-        if P.max() < self.classifier.confirm_prob:
-            return float(np.max(np.where(P >= self.classifier.plausible_prob, EXTRA, 0.0)))
-        return float(EXTRA[c])
-
     def prune(self, stamp: float) -> None:
-        dead = []
-        for k, rec in self._cells.items():
-            P = rec[5] if rec[5] is not None else self._post(rec)
-            ttl = float(TTL[int(np.argmax(P))])
-            if stamp - rec[3] > ttl:
-                dead.append(k)
-        for k in dead:
-            del self._cells[k]
+        n = self._n
+        if n == 0:
+            return
+        ttl = TTL[np.argmax(self._P[:n], axis=1)]
+        alive = (stamp - self._last[:n]) <= ttl
+        if alive.all():
+            return
+        keep = np.flatnonzero(alive)
+        remap = -np.ones(n, dtype=np.int64)
+        remap[keep] = np.arange(len(keep))
+        for name in ("_L", "_pt", "_P", "_W", "_last", "_extra"):
+            a = getattr(self, name)
+            a[:len(keep)] = a[keep]
+        self._index = {k: int(remap[r]) for k, r in self._index.items() if remap[r] >= 0}
+        self._n = len(keep)
 
     def hazards(self, stamp: float | None = None) -> np.ndarray:
         """(N,4): cell centre xyz and extra clearance, for cells needing extra room."""
-        rows = [(*rec[2], rec[4]) for rec in self._cells.values() if rec[4] > 0]
-        return np.array(rows, float).reshape(-1, 4)
+        n = self._n
+        sel = self._extra[:n] > 0
+        return np.c_[self._pt[:n][sel], self._extra[:n][sel]]
+
+    def cells(self):
+        """(centre xyz, extra clearance, posterior) of every live cell."""
+        n = self._n
+        return [(self._pt[i], float(self._extra[i]), self._P[i]) for i in range(n)]
 
     def label_counts(self) -> dict:
         out: dict = {}
-        for rec in self._cells.values():
-            P = rec[5] if rec[5] is not None else self._post(rec)
-            name = MATERIALS[int(np.argmax(P))].name
+        for i in np.argmax(self._P[:self._n], axis=1):
+            name = MATERIALS[int(i)].name
             out[name] = out.get(name, 0) + 1
         return out
 

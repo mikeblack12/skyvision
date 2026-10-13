@@ -388,6 +388,97 @@ the hard case. Testing this found and fixed a planner trap: after an escape
 had taken the drone close to the ground, every plan started inside the
 clearance and was rejected, so it hovered there; plans that do not get
 closer are now allowed.
+## Reliability, robustness and latency
+
+`sim/stress.py` measures all three (`python sim/stress.py all --out stress.json`).
+Times are milliseconds of CPU on the build machine (x86, one core, NumPy);
+on a Jetson the map and planner run on the GPU (nvblox, CUDA), so treat
+these as relative numbers and as an upper bound for the Python reference.
+
+### Latency (p99 per call; budget = the stage's cycle time)
+
+| Stage | Budget | Before | After |
+| --- | --- | --- | --- |
+| Safety filter + control (100 Hz) | 10 ms | 12.4 ms (max 37.5) | **1.4 ms** (max 2.7) |
+| Planning (20 Hz) | 50 ms | 219 ms | **27 ms** |
+| Perception / mapping | 50 ms | 41 ms | **33 ms** |
+| Full stack: LiDAR scan (10 Hz) | 100 ms | 352 ms | **71-107 ms** |
+| Full stack: perception with materials + temperature patterns | 50 ms | 80 ms | **38 ms** |
+| Full stack: planning with birds tracked | 50 ms | 69 ms | **44 ms** |
+
+What changed:
+
+* **Distance queries** use a k-d tree over occupied voxels that is rebuilt
+  only when the occupied set changes, instead of a full distance transform
+  after every depth frame. Results are identical to the distance transform
+  (tested to 0 m difference).
+* **Local planner** rolls out and scores all ~100 candidates in batched
+  array operations (one map query instead of ~100). Same decisions, 8x faster.
+* **Safety filter QP** is solved exactly by an active-set step (0.1 ms),
+  with an exact bounded-time face enumeration and the old iterative solver
+  as fallbacks; constraints are thinned to the closest point per direction
+  (15 deg x 30 deg) instead of the 64 closest points (often all on one trunk).
+* **Global route** searches a window around start and goal (4x less work)
+  and reuses its field while the map is unchanged.
+* **Map updates** no longer de-duplicate voxel indices (duplicates are
+  harmless); LiDAR carves free space along 1500 rays per scan at voxel
+  steps while every return is still marked (full-stack flights were not
+  slower: 12.7 s vs 13.2 s mean over 10 forests).
+* **Material map** is stored in arrays and updated in one vectorised step.
+
+### Reliability (40 random forests, 20-50 trees, first flight, no memory)
+
+| | Previous release | Now |
+| --- | --- | --- |
+| Reached the goal | 39 / 40 | **40 / 40** |
+| Collisions | 0 | 0 |
+| Mean flight time (paired) | 12.0 s | 12.2 s (same missions: -0.3 s mean) |
+| Closest pass to a tree | 1.04 m | 1.07 m |
+| Compute per mission | 50 s | **9.7 s** |
+
+Full sensor stack (materials, temperature patterns, LiDAR, all-sensor speed
+limit), 10 forests: 10 / 10, no collisions.
+
+The one failure of the previous release (40 trees, seed 0, a known gap) was
+a planner deadlock: "stop" kept winning through the plan-switch hysteresis
+although a way forward was feasible. Fixed two ways: standing still never
+benefits from hysteresis, and a **stall watchdog** (no progress toward the
+goal for 4 s) penalises standing still and accepts tighter (still
+hard-clearance-safe) gaps until the drone moves again. That forest now
+completes in 32 s; another 40-tree forest that the intermediate build stalled
+in completes in 12 s.
+
+### Robustness (fault injection, 5 forests each)
+
+| Fault | Reached | Collisions | Crashes |
+| --- | --- | --- | --- |
+| None | 5 / 5 | 0 | 0 |
+| 2 s depth blackout | 5 / 5 | 0 | 0 |
+| Thermal camera lost | 5 / 5 | 0 | 0 |
+| 3x depth noise | 5 / 5 | 0 | 0 |
+| 30 % depth dropout | 5 / 5 | 0 | 0 |
+| 3x actuator latency (150 ms) | 5 / 5 | 0 | 0 |
+| Wind gusts (3 m/s² side gusts + 3x turbulence) | 5 / 5 | 0 | 0 |
+| NaN / inf / absurd points from the driver | 5 / 5 | 0 | 0 |
+| CPU overruns (30 % of perception, 20 % of control cycles missed) | 5 / 5 | 0 | 0 |
+| Estimator freezes 0.5 s every 5 s | 5 / 5 | 0 | 0 |
+| Timestamp jitter (30 ms) | 5 / 5 | 0 | 0 |
+| LiDAR lost mid-flight | 5 / 5 | 0 | 0 |
+| Noise + dropout; latency + gusts; NaN + overruns + jitter | 15 / 15 | 0 | 0 |
+| **5x VIO drift** (GPS-denied) | 0 / 5 | 0 | 0 |
+
+Under 5x VIO drift the reported position uncertainty reaches 0.6-0.85 m and
+the integrity monitor does what it is designed to do: slow down, scan, fly
+back along the breadcrumbs, then hold position. Safe, but not mission
+complete; finishing would need relocalisation (GNSS, or matching live depth
+to the remembered / survey map), which is the next robustness step.
+
+Every entry point is now guarded: point clouds are cleaned (non-finite,
+wrongly shaped, beyond 200 m), side data that no longer lines up is dropped,
+a stage that raises is skipped and counted in `Autonomy.faults` (the safety
+filter keeps running on raw depth), and a non-finite vehicle state commands
+a hold.
+
 ## Repository map
 
 | Path | What it does | Spec section |
@@ -409,6 +500,7 @@ closer are now allowed.
 | `skyvision/learning/thermal_teacher.py` | Thermal self-labelling of colour/NIR pixels, site components, promotion gate | Continual learning |
 | `skyvision/mapping/survey_import.py` | LAS/LAZ survey import, georeferencing, survey map prior, wire hazards, survey-only route memory | Survey LiDAR |
 | `skyvision/perception/lidar.py` | LiDAR noise filter, moving-object (bird) detection, Livox Mid-360 UDP driver | Real-time LiDAR |
+| `sim/stress.py` | Reliability (Monte Carlo), robustness (fault injection) and latency bench | Verification |
 | `skyvision/planning/speed_governor.py` | Speed cap from live sensing range | Speed follows sensing |
 | `skyvision/planning/global_planner.py` | Dijkstra cost-to-go field + route | Global route |
 | `skyvision/planning/local_planner.py` | Risk-aware primitive + route-following planner, CVaR on agent predictions | Local trajectory |

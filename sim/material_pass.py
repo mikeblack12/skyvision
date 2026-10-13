@@ -105,8 +105,8 @@ def run(conditions: str, seed: int, classifier: M.MaterialClassifier | None = No
             painted = bool(cam._obj[oid][1][2].eps > 0.5)
         row = {"material": c.material, "painted": painted}
         for mode, a in stacks.items():
-            ex = [rec[4] for rec in a.materials._cells.values()
-                  if np.hypot(rec[2][0] - c.x, rec[2][1] - c.y) <= c.radius + 0.35 and rec[2][2] >= 0.55]
+            ex = [e for pt, e, _ in a.materials.cells()
+                  if np.hypot(pt[0] - c.x, pt[1] - c.y) <= c.radius + 0.35 and pt[2] >= 0.55]
             ex = np.array(ex)
             if not len(ex):
                 row[mode] = None

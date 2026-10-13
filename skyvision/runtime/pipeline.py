@@ -117,10 +117,19 @@ class Autonomy:
         self._lidar_stamp = -1e9
         self._pending_dets: list = []
         self.lidar_noise_dropped = 0
+        self.lidar_carve_rays = 1500          # free-space rays carved per scan (of each: returns, no-returns)
         # give way to birds and other flying animals
         self.give_way_m = 6.0
         self.give_way_speed = 1.5
         self.give_way_cycles = 0
+        self.faults: dict[str, int] = {}
+        # stall watchdog: no progress toward the goal for `stall_window_s` -> planner stall mode
+        self.stall_window_s = 4.0
+        self.stall_progress_m = 0.5
+        self._progress_ref: tuple[float, float] | None = None
+        self.stall_events = 0
+        self.last_fault: tuple | None = None
+        self.bad_points = 0
         self.escape_cycles = 0
         self.escape_speed = 3.5          # m/s sideways/down out of a bird's path
         self.escape_miss_m = 2.5         # act when a bird would pass closer than this...
@@ -129,8 +138,8 @@ class Autonomy:
         self._last_prune = -1e9
 
     # ------------------------------------------------------------ LiDAR
-    def lidar_update(self, stamp: float, sensor_origin: np.ndarray, points: np.ndarray,
-                     free_endpoints: np.ndarray | None = None) -> None:
+    def _lidar_update_impl(self, stamp: float, sensor_origin: np.ndarray, points: np.ndarray,
+                           free_endpoints: np.ndarray | None = None) -> None:
         """One real-time LiDAR scan (world frame, de-skewed). Insect / dust /
         rain returns are dropped, flying animals in known-free space become
         tracker detections, and the clean scan feeds the map and the safety
@@ -143,11 +152,9 @@ class Autonomy:
         pts = points[keep]
         self._pending_dets += self.moving.detect(pts, self.map, stamp)
         self.map.set_focus(sensor_origin)
-        sub = pts if len(pts) <= 6000 else pts[np.random.default_rng(int(stamp * 1000)).choice(len(pts), 6000, False)]
-        fe = free_endpoints
-        if fe is not None and len(fe) > 6000:
-            fe = fe[np.random.default_rng(int(stamp * 1000) + 1).choice(len(fe), 6000, False)]
-        self.map.integrate(sensor_origin, sub, None, fe)
+        # every return marks its voxel; free space is carved along a subset of rays per scan
+        self.map.integrate(sensor_origin, pts, None, free_endpoints, max_free_rays=self.lidar_carve_rays,
+                           carve_step=self.map.res)
         self.lidar_points, self._lidar_stamp = pts, stamp
 
     def update_rotors(self, rpms, rpm_max: float, accel_norm: float) -> None:
@@ -164,6 +171,25 @@ class Autonomy:
         if self.rpm_hover and self.rpm_max:
             a = min(a, braking_from_rotors(self.rpm_hover, self.rpm_max))
         return float(a)
+
+    def _watch_stall(self, stamp: float, pos: np.ndarray, goal: np.ndarray) -> None:
+        """Progress = drop in route distance to the goal. If it has not dropped
+        by `stall_progress_m` within `stall_window_s`, put the planner in stall
+        mode (standing still is penalised, no plan hysteresis) until it moves."""
+        gp = self.global_planner
+        d = float(gp.cost_to_go(pos[None])[0]) if gp.ctg is not None else float(np.linalg.norm(goal - pos))
+        if d >= 1e5:
+            d = float(np.linalg.norm(goal - pos))
+        if self._progress_ref is None or d < self._progress_ref[1] - self.stall_progress_m:
+            self._progress_ref = (stamp, d)
+            if self.planner.stalled:
+                self.planner.stalled = False
+            return
+        if stamp - self._progress_ref[0] > self.stall_window_s and d > 1.5 and not self.planner.stalled:
+            self.planner.stalled = True
+            self.stall_events += 1
+            if self.logger is not None:
+                self.logger.trigger(stamp, ["stall"], {"distance_to_goal": d})
 
     def _give_way(self, pos: np.ndarray, vel: np.ndarray, horizon: float = 3.0) -> bool:
         """Will a tracked flying animal pass within `give_way_m` in the next seconds?"""
@@ -233,6 +259,7 @@ class Autonomy:
         if thermal_context is not None:
             self.materials.patterns = ThermalObjects(PatternModel())
             self.materials.context = thermal_context
+            self.materials.patterns.model.priors(thermal_context.regime)   # fit now, not mid-flight
         self._ground_dT: float | None = None
         return self.materials
 
@@ -249,12 +276,121 @@ class Autonomy:
                 self._ground_dT = m if self._ground_dT is None else 0.9 * self._ground_dT + 0.1 * m
         ground = self._ground_dT if self._ground_dT is not None else 0.0
         if ctx.time_of_day == "day" and ctx.clear_sky:
-            sh = shadow_from_map(pts, normals, ctx.sun_dir, self.map.occupied, self.map.origin, self.map.res)
+            sh = shadow_from_map(pts, normals, ctx.sun_dir, self.map, self.map.origin, self.map.res)
         else:
             sh = np.zeros(len(pts), bool)
         I, env = estimate_geometry(pts, normals, sensor_origin, ctx, ground, sh)
         sigma = np.sqrt(sg ** 2 + self.materials.patterns.model.model_sigma ** 2)
         return y, sigma, I, env
+
+
+    # ------------------------------------------------------------------
+    # Guarded entry points. Sensor drivers can deliver NaN / inf / absurd
+    # points or wrongly shaped arrays, estimators can glitch, and any stage
+    # can raise. None of that may stop the 100 Hz safety loop: inputs are
+    # cleaned, a failing stage is skipped (counted in self.faults, logged),
+    # and the vehicle is held in place if its own state is not trustworthy.
+    # ------------------------------------------------------------------
+    MAX_POINT_RANGE = 200.0
+
+    def _fault(self, stage: str, stamp: float, err: Exception | str) -> None:
+        self.faults[stage] = self.faults.get(stage, 0) + 1
+        self.last_fault = (stamp, stage, str(err)[:200])
+        if self.logger is not None:
+            self.logger.trigger(stamp, [f"{stage}_fault"], {"error": str(err)[:200]})
+
+    def _clean_points(self, pts, origin) -> tuple[np.ndarray, np.ndarray]:
+        """(clean (N,3) float array, mask over the input rows)."""
+        try:
+            a = np.asarray(pts, dtype=float)
+        except (TypeError, ValueError):
+            return np.zeros((0, 3)), np.zeros(0, bool)
+        if a.ndim != 2 or a.shape[1] != 3:
+            self.bad_points += int(a.shape[0]) if a.ndim >= 1 else 1
+            return np.zeros((0, 3)), np.zeros(len(a) if a.ndim >= 1 else 0, bool)
+        ok = np.all(np.isfinite(a), axis=1)
+        if np.all(np.isfinite(origin)):
+            ok &= np.linalg.norm(np.where(ok[:, None], a, 0.0) - origin[None], axis=1) <= self.MAX_POINT_RANGE
+        self.bad_points += int((~ok).sum())
+        return a[ok], ok
+
+    @staticmethod
+    def _rows(x, mask, n_in):
+        if x is None:
+            return None
+        x = np.asarray(x)
+        return x[mask] if len(x) == n_in else None       # misaligned side data is dropped, not guessed
+
+    def perception_update(self, stamp: float, sensor_origin: np.ndarray, points_world: np.ndarray,
+                          detections: list[Detection3D], health: HealthReport,
+                          semantic_cost: np.ndarray | None = None,
+                          free_endpoints: np.ndarray | None = None,
+                          material_posterior: np.ndarray | None = None,
+                          thermal_obs: np.ndarray | None = None, normals: np.ndarray | None = None) -> None:
+        origin = np.asarray(sensor_origin, float)
+        n_in = len(points_world) if hasattr(points_world, "__len__") else 0
+        pts, m = self._clean_points(points_world, origin)
+        if not np.all(np.isfinite(origin)):
+            self._fault("perception_input", stamp, "non-finite sensor origin")
+            self.raw_points = pts
+            return
+        fe = None if free_endpoints is None else self._clean_points(free_endpoints, origin)[0]
+        try:
+            self._perception_update_impl(stamp, origin, pts, detections, health,
+                                         self._rows(semantic_cost, m, n_in), fe,
+                                         self._rows(material_posterior, m, n_in), self._rows(thermal_obs, m, n_in),
+                                         self._rows(normals, m, n_in))
+        except Exception as e:                      # keep flying on raw depth; mapping will catch up
+            self._fault("perception", stamp, e)
+            self.raw_points, self.raw_extra = pts, None
+
+    def lidar_update(self, stamp: float, sensor_origin: np.ndarray, points: np.ndarray,
+                     free_endpoints: np.ndarray | None = None) -> None:
+        origin = np.asarray(sensor_origin, float)
+        if not np.all(np.isfinite(origin)):
+            self._fault("lidar_input", stamp, "non-finite sensor origin")
+            return
+        pts, _ = self._clean_points(points, origin)
+        fe = None if free_endpoints is None else self._clean_points(free_endpoints, origin)[0]
+        try:
+            self._lidar_update_impl(stamp, origin, pts, fe)
+        except Exception as e:
+            self._fault("lidar", stamp, e)
+            self.lidar_points, self._lidar_stamp = pts, stamp
+
+    def _state_ok(self) -> bool:
+        st = self.vehicle.state()
+        return bool(np.all(np.isfinite(st.position)) and np.all(np.isfinite(st.velocity)))
+
+    def plan_step(self, stamp: float) -> Trajectory | None:
+        if not self._state_ok():
+            self._fault("state", stamp, "non-finite vehicle state")
+            self.trajectory = None
+            return None
+        try:
+            return self._plan_step_impl(stamp)
+        except Exception as e:                      # no plan -> control holds position
+            self._fault("planning", stamp, e)
+            self.trajectory = None
+            return None
+
+    def control_step(self, stamp: float) -> VelocityCommand:
+        hold = VelocityCommand(stamp, np.zeros(3), source="fault_hold")
+        if not self._state_ok():
+            self._fault("state", stamp, "non-finite vehicle state")
+            self.vehicle.send_velocity(hold)
+            return hold
+        try:
+            cmd = self._control_step_impl(stamp)
+        except Exception as e:
+            self._fault("control", stamp, e)
+            self.vehicle.send_velocity(hold)
+            return hold
+        if not np.all(np.isfinite(cmd.velocity)):
+            self._fault("control", stamp, "non-finite command")
+            self.vehicle.send_velocity(hold)
+            return hold
+        return cmd
 
     # -------------------------------------------------------- route memory
     def use_memory(self, mem: RouteMemory, opt: OptimizerConfig | None = None) -> RouteReference:
@@ -304,7 +440,7 @@ class Autonomy:
         self.exploring = True
 
     # ---------------------------------------------------------- perception
-    def perception_update(self, stamp: float, sensor_origin: np.ndarray, points_world: np.ndarray,
+    def _perception_update_impl(self, stamp: float, sensor_origin: np.ndarray, points_world: np.ndarray,
                           detections: list[Detection3D], health: HealthReport,
                           semantic_cost: np.ndarray | None = None,
                           free_endpoints: np.ndarray | None = None,
@@ -367,7 +503,7 @@ class Autonomy:
                 cap = min(cap, d.speed_ceiling)
         return float(cap)
 
-    def plan_step(self, stamp: float) -> Trajectory | None:
+    def _plan_step_impl(self, stamp: float) -> Trajectory | None:
         st = self.vehicle.state()
         self.crumbs.update(st.position)
         d = self.directive
@@ -386,6 +522,7 @@ class Autonomy:
         if not self.flown or np.linalg.norm(st.position - self.flown[-1]) >= 0.5:
             self.flown.append(st.position.copy())
         cap = self._speed_cap()
+        self._watch_stall(stamp, st.position, goal)
         if self._give_way(st.position, st.velocity):
             cap = min(cap, self.give_way_speed)
             self.give_way_cycles += 1
@@ -450,7 +587,7 @@ class Autonomy:
             v[:2] *= self.blind_speed / sp
         return v, yaw_rate
 
-    def control_step(self, stamp: float) -> VelocityCommand:
+    def _control_step_impl(self, stamp: float) -> VelocityCommand:
         st = self.vehicle.state()
         d = self.directive
         if d is not None and d.action in (Action.HOVER, Action.HANDOFF_FC):

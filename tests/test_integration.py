@@ -62,6 +62,19 @@ class TestSurveyAndLidar(unittest.TestCase):
         self.assertGreater(r["lidar_noise_dropped"], 0)
 
 
+class TestRobustness(unittest.TestCase):
+    def test_corrupted_sensors_and_cpu_overruns(self):
+        r = run(trees=30, seed=2, max_time=40.0, fault="nan_points,cpu_overrun,clock_jitter,noise3x")
+        self.assertTrue(r["reached"] and not r["collided"], r)
+
+    def test_dense_forest_pocket_is_escaped(self):
+        # 40 trees, seed 0: the first flight used to hover in a pocket for ever (stop won through
+        # plan hysteresis); the stall watchdog now gets it out
+        r = run(trees=40, seed=0, max_time=60.0)
+        self.assertTrue(r["reached"] and not r["collided"], r)
+        self.assertGreater(r["min_tree_clearance_m"], 1.0)
+
+
 class TestTeachAndRepeat(unittest.TestCase):
     def test_repeat_run_uses_memory_and_is_not_slower(self):
         from run_sil import repeat

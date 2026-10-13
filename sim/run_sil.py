@@ -43,7 +43,13 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         hazard_objects: list | None = None, thermal_patterns: bool = False, wires: list | None = None,
         survey: bool = False, survey_error_m: float = 0.0, survey_yaw_error_deg: float = 0.0,
         lidar: bool = False, birds: list | None = None, insects: int = 0, lidar_filter: bool = True,
-        sensor_suite: bool = False, static_hazards: np.ndarray | None = None) -> dict:
+        sensor_suite: bool = False, static_hazards: np.ndarray | None = None, profile: bool = False) -> dict:
+    """`fault`: one or more of FAULTS, comma separated (robustness testing)."""
+    F = set(fault.split(",")) if fault else set()
+    unknown = F - set(FAULTS)
+    if unknown:
+        raise ValueError(f"unknown fault(s) {sorted(unknown)}; known: {', '.join(FAULTS)}")
+    frng = np.random.default_rng(seed + 4242)
     cfg = load_config(config)
     cfg.map.size_xy = 90.0
     cfg.map.size_z = 8.0
@@ -60,6 +66,24 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         world.cylinders += w["poles"]
     world.birds = list(birds or [])
     veh = SimVehicle(world, start, seed=seed)
+    if "vio_drift5x" in F:
+        veh.vio_drift_per_m *= 5
+    if "latency" in F:
+        veh.latency = 0.15
+    if "gusts" in F:
+        veh.wind_std *= 3
+    if "stale_state" in F:                 # the estimator freezes for 0.5 s every 5 s
+        _true_state = veh.state
+        _frozen = {}
+
+        def _stale():
+            if (veh.t % 5.0) > 4.5:
+                if "s" not in _frozen:
+                    _frozen["s"] = _true_state()
+                return _frozen["s"]
+            _frozen.pop("s", None)
+            return _true_state()
+        veh.state = _stale
     cam = None
     fence = Geofence([Zone("site", np.array([[-20, -25], [80, -25], [80, 25], [-20, 25]], float),
                            0.0, 7.5, keep_in=True)])
@@ -69,6 +93,7 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
     auto.map.mark_known_free(start - np.array([2, 2, 1.5]), start + np.array([2, 2, 1.5]))
     auto.set_goal(goal)
     auto.early_change_reaction = early_change_reaction
+    timers = _attach_profiler(auto) if profile else None
     if static_hazards is not None:
         auto.set_static_hazards(static_hazards)
     if survey and memory is None:
@@ -101,21 +126,32 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
     n_rays = 64 * 20
     while t < max_time:
         k = int(round(t / dt))
-        if lidar and k % 10 == 0:   # 10 Hz LiDAR scans
+        if "gusts" in F:                    # 1 s side gusts of 3 m/s^2 every 4 s
+            veh.ext_accel = np.array([0.0, 3.0 * np.sign(np.sin(t * 0.8)), 0.0]) if (t % 4.0) < 1.0 else np.zeros(3)
+        if lidar and k % 10 == 0 and not ("lidar_loss" in F and t > 5.0):   # 10 Hz LiDAR scans
             lp, lf = veh.lidar_scan(insects=insects)
             auto.lidar_update(t, veh.state().position, lp, lf)
-        if k % 6 == 0:   # ~16 Hz perception
-            blackout = fault == "depth_blackout" and 6.0 <= t < 8.0
+        skip_cycle = "cpu_overrun" in F and frng.random() < 0.3
+        if k % 6 == 0 and not skip_cycle:   # ~16 Hz perception
+            blackout = "depth_blackout" in F and 6.0 <= t < 8.0
             if blackout:
                 pts, free = np.zeros((0, 3)), np.zeros((0, 3))
             else:
-                pts, free = veh.depth_scan(n_h=64, n_v=20, max_range=20.0)
+                pts, free = veh.depth_scan(n_h=64, n_v=20, max_range=20.0,
+                                           noise=0.06 if "noise3x" in F else 0.02,
+                                           dropout=0.3 if "dropout30" in F else 0.0)
+            if "nan_points" in F and len(pts):    # corrupted returns from a faulty driver
+                bad = frng.random(len(pts))
+                pts = pts.copy()
+                pts[bad < 0.01] = np.nan
+                pts[(bad >= 0.01) & (bad < 0.015)] = np.inf
+                pts[(bad >= 0.015) & (bad < 0.02)] = 1e6
             st = veh.state()
             # valid = rays that produced a measurement: a hit or a cleared no-return
             valid_frac = 0.0 if blackout else (len(pts) + len(free)) / n_rays
             health = HealthReport(stamp=t, vio=max(0.0, 1.0 - st.position_sigma() / 1.0),
                                   depth_valid_fraction=valid_frac,
-                                  thermal_ok=not (fault == "thermal_loss" and t > 5.0))
+                                  thermal_ok=not ("thermal_loss" in F and t > 5.0))
             post = None
             th_obs = None
             if cam is not None and len(pts):
@@ -138,7 +174,8 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                     fogk = 0.4 if conditions == "fog" else 1.0          # 905 nm light is scattered by fog too
                     sensors.append(SensorStatus("LiDAR", 10.0, 0.02, {"static": 40.0 * fogk, "animal": 25.0 * fogk}))
                 auto.sensor_status = sensors
-            auto.perception_update(t, st.position, pts, [], health, free_endpoints=free, material_posterior=post,
+            stamp = t + (frng.normal(0, 0.03) if "clock_jitter" in F else 0.0)
+            auto.perception_update(stamp, st.position, pts, [], health, free_endpoints=free, material_posterior=post,
                                    thermal_obs=th_obs if (cam is not None and thermal_patterns and len(pts)) else None,
                                    normals=cam.last_normals_est if (cam is not None and thermal_patterns) else None)
             if cam is not None and len(pts) and auto.raw_extra is not None:
@@ -156,9 +193,10 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
                 oth = (true_extra == 0) & above
                 mat_scores["other_pts"] += int(oth.sum())
                 mat_scores["other_extra"] += int((auto.raw_extra[oth] > 0).sum())
-        if k % 5 == 0:   # 20 Hz planning
+        if k % 5 == 0 and not (skip_cycle and frng.random() < 0.5):   # 20 Hz planning
             auto.plan_step(t)
-        auto.control_step(t)
+        if not ("cpu_overrun" in F and frng.random() < 0.2):         # a late control cycle: last command holds
+            auto.control_step(t)
         if k % 5 == 0:
             caps.append(auto.telemetry.speed_cap)
             if auto.speed_decision is not None:
@@ -218,6 +256,8 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
         out["false_bird_tracks"] = len(bird_track_ids - true_bird_ids)   # never near a real bird
         out["give_way_s"] = round(auto.give_way_cycles * 0.05, 2)
         out["escape_s"] = round(auto.escape_cycles * 0.01, 2)
+    if timers is not None:
+        out["latency_ms"] = {name: _stats(v) for name, v in timers.items() if v}
     if world.wires:
         out["min_clearance_to_wire_m"] = round(min_wire, 2)
     if survey:
@@ -259,6 +299,51 @@ def run(trees: int = 40, seed: int = 0, fault: str | None = None, max_time: floa
 
 
 _CLASSIFIER = None
+
+FAULTS = ("depth_blackout", "thermal_loss", "noise3x", "dropout30", "vio_drift5x", "latency", "gusts",
+          "nan_points", "cpu_overrun", "stale_state", "lidar_loss", "clock_jitter")
+
+
+def _attach_profiler(auto) -> dict:
+    """Wrap the pipeline stages with wall-clock timers (ms per call)."""
+    import time as _time
+    timers: dict[str, list] = {}
+
+    def wrap(obj, name, label):
+        fn = getattr(obj, name)
+
+        def timed(*a, **kw):
+            t0 = _time.perf_counter()
+            try:
+                return fn(*a, **kw)
+            finally:
+                timers.setdefault(label, []).append((_time.perf_counter() - t0) * 1000.0)
+        setattr(obj, name, timed)
+
+    wrap(auto, "perception_update", "perception_update (total)")
+    wrap(auto, "lidar_update", "lidar_update (total)")
+    wrap(auto, "plan_step", "plan_step (total)")
+    wrap(auto, "control_step", "control_step (total)")
+    wrap(auto.map, "integrate", "  map.integrate")
+    wrap(auto.cbf, "filter", "  cbf.filter")
+    wrap(auto.planner, "plan", "  local_planner.plan")
+    wrap(auto.global_planner, "plan", "  global_planner.plan")
+    wrap(auto.tracker, "update", "  tracker.update")
+    wrap(auto.supervisor, "step", "  supervisor.step")
+    orig_enable = auto.enable_materials
+
+    def enable(*a, **kw):
+        mm = orig_enable(*a, **kw)
+        wrap(mm, "update", "  materials.update")
+        return mm
+    auto.enable_materials = enable
+    return timers
+
+
+def _stats(v) -> dict:
+    a = np.asarray(v)
+    return {"n": int(len(a)), "p50": round(float(np.percentile(a, 50)), 2), "p95": round(float(np.percentile(a, 95)), 2),
+            "p99": round(float(np.percentile(a, 99)), 2), "max": round(float(a.max()), 2)}
 
 # survey coordinates of the drone's home in a made-up projected CRS (UTM-like metres)
 SURVEY_HOME = np.array([512340.0, 4417820.0, 231.5])
@@ -359,7 +444,7 @@ def main(argv=None) -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--trees", type=int, default=40)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--fault", choices=["depth_blackout", "thermal_loss"])
+    p.add_argument("--fault", help="comma-separated: " + ", ".join(FAULTS))
     p.add_argument("--config")
     p.add_argument("--max-time", type=float, default=60.0)
     p.add_argument("-v", "--verbose", action="store_true")

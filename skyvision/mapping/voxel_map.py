@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 from ..core.config import MapConfig
 
@@ -30,11 +31,24 @@ class VoxelMap:
         self.semantic_cost = np.zeros(self.shape, dtype=np.float32)
         self._esdf: np.ndarray | None = None
         self._esdf_lo = np.zeros(3, dtype=int)          # window corner (voxel index)
+        # distance queries: k-d tree over occupied voxel centres in the focus window,
+        # rebuilt only when the OCCUPIED set changes (not on every free-space update)
+        self._tree = None
+        self._tree_lo = np.zeros(3, dtype=int)
+        self._tree_hi = np.zeros(3, dtype=int)
+        self._tree_valid = False
+        self.rebuilds = 0
+        self.version = 0
         self._sem_dil: np.ndarray | None = None
         self._sem_any = False
         self.focus: np.ndarray | None = None              # world point the ESDF window follows
         self.esdf_half_extent = cfg.max_range + 2.0       # m, horizontal half-size of ESDF window
         self._p_occ_thresh = np.log(cfg.occupied_threshold / (1 - cfg.occupied_threshold))
+
+    def _invalidate(self) -> None:
+        self._esdf = None
+        self._tree_valid = False
+        self.version += 1            # the occupied set (or the focus window) changed
 
     # ------------------------------------------------------------- indexing
     def world_to_index(self, pts: np.ndarray) -> np.ndarray:
@@ -49,7 +63,8 @@ class VoxelMap:
     # --------------------------------------------------------------- update
     def integrate(self, sensor_origin: np.ndarray, points: np.ndarray,
                   semantic_cost: np.ndarray | None = None,
-                  free_endpoints: np.ndarray | None = None) -> None:
+                  free_endpoints: np.ndarray | None = None, max_free_rays: int | None = None,
+                  carve_step: float | None = None) -> None:
         """Insert a world-frame point cloud observed from `sensor_origin`.
 
         Endpoints get a hit; voxels along each ray (sampled at half the
@@ -60,11 +75,21 @@ class VoxelMap:
         up to that point (e.g. sky-segmented pixels cleared to max range, or
         a LiDAR no-return). Invalid stereo pixels must NOT be passed here:
         no return from stereo means unknown, not free.
+
+        `max_free_rays`: carve free space along at most this many rays of
+        each kind per call (a random, reproducible subset). Every return is
+        still marked occupied; free space builds up over successive scans.
+        Dense sensors (LiDAR: ~20k returns per scan) need this to stay in
+        their time budget.
         """
         pts = np.asarray(points, float).reshape(-1, 3)
         o = np.asarray(sensor_origin, float)
+        rng = np.random.default_rng(len(pts) * 7919 + (0 if free_endpoints is None else len(free_endpoints)))
         if free_endpoints is not None and len(free_endpoints):
-            self._clear_rays(o, np.asarray(free_endpoints, float).reshape(-1, 3))
+            fe = np.asarray(free_endpoints, float).reshape(-1, 3)
+            if max_free_rays is not None and len(fe) > max_free_rays:
+                fe = fe[rng.choice(len(fe), max_free_rays, replace=False)]
+            self._clear_rays(o, fe, carve_step)
         if pts.size == 0:
             return
         vec = pts - o
@@ -75,12 +100,15 @@ class VoxelMap:
         hit = dist <= self.cfg.max_range
         dirs = vec / dist[:, None]
         ray_len = np.minimum(dist, self.cfg.max_range)
-        step = self.res * 0.5
-        n_steps = int(np.ceil(ray_len.max() / step))
+        step = carve_step or self.res * 0.5
+        carve = np.arange(len(dirs))
+        if max_free_rays is not None and len(dirs) > max_free_rays:
+            carve = rng.choice(len(dirs), max_free_rays, replace=False)
+        n_steps = int(np.ceil(ray_len[carve].max() / step)) if len(carve) else 0
         ts = np.arange(n_steps) * step
         # free-space samples (stop one voxel short of the hit)
-        samples = o + dirs[:, None, :] * ts[None, :, None]
-        valid = ts[None, :] < (ray_len[:, None] - self.res)
+        samples = o + dirs[carve][:, None, :] * ts[None, :, None]
+        valid = ts[None, :] < (ray_len[carve][:, None] - self.res)
         free_idx = self.world_to_index(samples[valid])
         free_idx = free_idx[self.in_bounds(free_idx)]
         if free_idx.size:
@@ -89,16 +117,18 @@ class VoxelMap:
         ok = self.in_bounds(hit_idx)
         if np.any(ok):
             hi = tuple(hit_idx[ok].T)
+            before = self.observed[hi] & (self.log_odds[hi] > self._p_occ_thresh)
             np.add.at(self.log_odds, hi, self.cfg.log_odds_hit)
             self.log_odds[hi] = np.minimum(self.log_odds[hi], self.cfg.log_odds_clamp)
             self.observed[hi] = True
+            if np.any(~before & (self.log_odds[hi] > self._p_occ_thresh)):
+                self._invalidate()
             if cost is not None:
                 np.maximum.at(self.semantic_cost, hi, cost[hit][ok])
                 self._sem_dil = None
                 self._sem_any = bool(self._sem_any or np.any(cost[hit][ok] > 0))
-        self._esdf = None
 
-    def _clear_rays(self, o: np.ndarray, ends: np.ndarray) -> None:
+    def _clear_rays(self, o: np.ndarray, ends: np.ndarray, step: float | None = None) -> None:
         vec = ends - o
         dist = np.linalg.norm(vec, axis=1)
         keep = dist > 1e-3
@@ -107,7 +137,7 @@ class VoxelMap:
             return
         dirs = vec / dist[:, None]
         L = np.minimum(dist, self.cfg.max_range)
-        step = self.res * 0.5
+        step = step or self.res * 0.5
         ts = np.arange(int(np.ceil(L.max() / step))) * step
         samples = o + dirs[:, None, :] * ts[None, :, None]
         valid = ts[None, :] <= L[:, None]
@@ -115,15 +145,19 @@ class VoxelMap:
         idx = idx[self.in_bounds(idx)]
         if idx.size:
             self._apply_miss(idx)
-        self._esdf = None
 
     def _apply_miss(self, idx: np.ndarray) -> None:
-        """One miss per distinct voxel (flat-index unique is much faster than
-        row-unique on (N,3)); clamps only the touched voxels."""
-        flat = np.unique(np.ravel_multi_index(tuple(idx.T), tuple(self.shape)))
+        """One miss per distinct voxel per frame; clamps only the touched voxels."""
+        # repeated indices are harmless here: the right-hand side is computed from the old
+        # values and every copy writes the same result, so no (costly) np.unique is needed
+        flat = np.ravel_multi_index(tuple(idx.T), tuple(self.shape))
         lo = self.log_odds.reshape(-1)
+        ob = self.observed.reshape(-1)
+        was_occ = ob[flat] & (lo[flat] > self._p_occ_thresh)
         lo[flat] = np.maximum(lo[flat] + self.cfg.log_odds_miss, -self.cfg.log_odds_clamp)
-        self.observed.reshape(-1)[flat] = True
+        ob[flat] = True
+        if np.any(was_occ & (lo[flat] <= self._p_occ_thresh)):
+            self._invalidate()          # an obstacle was cleared
 
     def add_box(self, lo: np.ndarray, hi: np.ndarray) -> None:
         """Mark an axis-aligned box occupied (simulation / known obstacles)."""
@@ -131,7 +165,7 @@ class VoxelMap:
         b = np.clip(self.world_to_index(hi), 0, self.shape - 1) + 1
         self.log_odds[a[0]:b[0], a[1]:b[1], a[2]:b[2]] = self.cfg.log_odds_clamp
         self.observed[a[0]:b[0], a[1]:b[1], a[2]:b[2]] = True
-        self._esdf = None
+        self._invalidate()
 
     def mark_known_free(self, lo: np.ndarray, hi: np.ndarray) -> None:
         a = np.clip(self.world_to_index(lo), 0, self.shape - 1)
@@ -140,7 +174,7 @@ class VoxelMap:
         obs = self.observed[a[0]:b[0], a[1]:b[1], a[2]:b[2]]
         region[~obs] = -self.cfg.log_odds_clamp
         obs[:] = True
-        self._esdf = None
+        self._invalidate()
 
     # -------------------------------------------------------------- queries
     @property
@@ -160,7 +194,7 @@ class VoxelMap:
         center = np.asarray(center, float)
         if self.focus is None or np.linalg.norm(center[:2] - self.focus[:2]) > 2.0:
             self.focus = center.copy()
-            self._esdf = None
+            self._invalidate()
 
     def _window(self) -> tuple[np.ndarray, np.ndarray]:
         if self.focus is None:
@@ -185,21 +219,36 @@ class VoxelMap:
             self._esdf_lo = lo
         return self._esdf
 
+    def _distance_tree(self):
+        if not self._tree_valid:
+            lo, hi = self._window()
+            sl = (slice(lo[0], hi[0]), slice(lo[1], hi[1]), slice(lo[2], hi[2]))
+            occ = np.argwhere(self.observed[sl] & (self.log_odds[sl] > self._p_occ_thresh))
+            self._tree = cKDTree(occ) if len(occ) else None
+            self._tree_lo, self._tree_hi = lo, hi
+            self._tree_valid = True
+            self.rebuilds += 1
+        return self._tree
+
     def distance(self, pts: np.ndarray) -> np.ndarray:
-        """Nearest-obstacle distance at world points. Outside the map -> 0
-        (unsafe, so the planner never leaves the mapped volume); inside the
-        map but outside the ESDF window -> 1e3 (nothing mapped near enough to
-        matter; such points are also typically unknown and penalised)."""
+        """Nearest-obstacle distance at world points (between voxel centres,
+        exactly what a Euclidean distance transform gives). Outside the map
+        -> 0 (unsafe, so the planner never leaves the mapped volume); inside
+        the map but outside the focus window, or nothing within 30 m -> 1e3.
+        Backed by a k-d tree over occupied voxels that is rebuilt only when
+        the occupied set changes (about 10x cheaper than recomputing an
+        ESDF after every depth frame)."""
         idx = self.world_to_index(np.atleast_2d(pts))
         ok = self.in_bounds(idx)
         out = np.zeros(len(idx), dtype=np.float32)
         if np.any(ok):
-            e = self.esdf()
-            rel = idx[ok] - self._esdf_lo
-            inw = np.all((rel >= 0) & (rel < np.array(e.shape)), axis=1)
+            tree = self._distance_tree()
+            rel = idx[ok] - self._tree_lo
+            inw = np.all((rel >= 0) & (rel < (self._tree_hi - self._tree_lo)), axis=1)
             vals = np.full(len(rel), 1e3, dtype=np.float32)
-            if np.any(inw):
-                vals[inw] = e[tuple(rel[inw].T)]
+            if tree is not None and np.any(inw):
+                d, _ = tree.query(rel[inw], distance_upper_bound=30.0 / self.res)
+                vals[inw] = np.where(np.isfinite(d), d * self.res, 1e3)
             out[ok] = vals
         return out
 
@@ -261,7 +310,7 @@ class VoxelMap:
         self.log_odds[:] = np.where(known_here, self.log_odds,
                                     np.where(o, occupied_logodds, np.where(b, free_logodds, self.log_odds)))
         self.observed |= b
-        self._esdf = None
+        self._invalidate()
         return int((b & ~known_here).sum())
 
     def is_known(self, pts: np.ndarray) -> np.ndarray:

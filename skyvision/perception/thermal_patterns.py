@@ -69,7 +69,7 @@ class ThermalContext:
         return (self.time_of_day, bool(self.clear_sky))
 
 
-def shadow_from_map(points: np.ndarray, normals: np.ndarray, sun_dir: np.ndarray, occupied: np.ndarray,
+def shadow_from_map(points: np.ndarray, normals: np.ndarray, sun_dir: np.ndarray, occupied,
                     origin: np.ndarray, res: float, max_dist: float = 15.0) -> np.ndarray:
     """Is each point shadowed by something in the drone's own map? March from
     just off the surface toward the sun and look for an occupied voxel."""
@@ -79,6 +79,14 @@ def shadow_from_map(points: np.ndarray, normals: np.ndarray, sun_dir: np.ndarray
     start = points + 0.35 * normals
     ray = start[:, None, :] + steps[None, :, None] * sun_dir[None, None, :]
     idx = np.floor((ray - origin) / res).astype(int)
+    if hasattr(occupied, "log_odds"):          # a VoxelMap: look up only the sampled voxels
+        vm = occupied
+        shape = np.array(vm.shape)
+        ok = np.all((idx >= 0) & (idx < shape), axis=2)
+        hit = np.zeros(ok.shape, bool)
+        ii = tuple(idx[ok].T)
+        hit[ok] = vm.observed[ii] & (vm.log_odds[ii] > vm._p_occ_thresh)
+        return hit.any(axis=1)
     shape = np.array(occupied.shape)
     ok = np.all((idx >= 0) & (idx < shape), axis=2)
     hit = np.zeros(ok.shape, bool)

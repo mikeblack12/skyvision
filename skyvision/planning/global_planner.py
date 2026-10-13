@@ -35,16 +35,22 @@ class GlobalPlanner:
         self.res = vmap.res * downsample
         self._goal_z = 0.0
         self.hazards: np.ndarray | None = None   # (N,4) x,y,z,extra clearance (material hazards)
+        self.reused = 0
+        self.window_margin = 20.0      # m around start and goal searched by Dijkstra
 
-    def _grid(self, z: float) -> tuple[np.ndarray, np.ndarray]:
+    def _grid(self, z: float, win: tuple[int, int, int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Occupancy / known grids (planner cells) of the height band, inside
+        the planner-cell window win = (x0, x1, y0, y1) or the whole map."""
         m = self.map
+        d = self.ds
         z0 = max(int((z - self.band - m.origin[2]) / m.res), 0)
         z1 = min(int((z + self.band - m.origin[2]) / m.res) + 1, m.shape[2])
-        occ3 = m.observed[:, :, z0:z1] & (m.log_odds[:, :, z0:z1] > m._p_occ_thresh)
+        x0, x1, y0, y1 = win if win is not None else (0, m.shape[0] // d, 0, m.shape[1] // d)
+        sl = (slice(x0 * d, x1 * d), slice(y0 * d, y1 * d), slice(z0, z1))
+        occ3 = m.observed[sl] & (m.log_odds[sl] > m._p_occ_thresh)
         occ = occ3.any(axis=2)
-        known = m.observed[:, :, z0:z1].any(axis=2)
-        d = self.ds
-        nx, ny = occ.shape[0] // d, occ.shape[1] // d
+        known = m.observed[sl].any(axis=2)
+        nx, ny = x1 - x0, y1 - y0
         occ = occ[:nx * d, :ny * d].reshape(nx, d, ny, d).any(axis=(1, 3))
         known = known[:nx * d, :ny * d].reshape(nx, d, ny, d).any(axis=(1, 3))
         r = int(np.ceil(self.inflate / self.res))
@@ -55,8 +61,8 @@ class GlobalPlanner:
         if hz is not None and len(hz):
             hz = hz[np.abs(hz[:, 2] - z) <= self.band + hz[:, 3] + self.inflate]
             if len(hz):
-                cx = self.map.origin[0] + (np.arange(nx) + 0.5) * self.res
-                cy = self.map.origin[1] + (np.arange(ny) + 0.5) * self.res
+                cx = self.map.origin[0] + (x0 + np.arange(nx) + 0.5) * self.res
+                cy = self.map.origin[1] + (y0 + np.arange(ny) + 0.5) * self.res
                 for x, y, _, e in hz:
                     rr = self.inflate + e
                     ix = np.flatnonzero(np.abs(cx - x) <= rr)
@@ -71,10 +77,28 @@ class GlobalPlanner:
         return int(np.clip(c[0], 0, shape[0] - 1)), int(np.clip(c[1], 0, shape[1] - 1))
 
     def plan(self, start: np.ndarray, goal: np.ndarray) -> list[np.ndarray]:
-        occ, known = self._grid(float(start[2]))
+        # the cost-to-go field depends only on the map, the goal, the flight height band and the
+        # hazards, not on where the vehicle is: reuse it while none of those changed
+        key = (getattr(self.map, "version", None), tuple(np.round(goal, 2)), round(float(start[2]) / self.band),
+               None if self.hazards is None else (len(self.hazards), float(np.sum(self.hazards)) if len(self.hazards) else 0.0))
+        if key[0] is not None and key == getattr(self, "_key", None) and self.ctg is not None:
+            occ_shape = self.ctg.shape
+            self.path = self._descend(self._cell(start, occ_shape))
+            self.reused += 1
+            return self.path
+        self._key = key
+        # search only a window around start and goal (plus `window_margin`): the field is
+        # needed near the vehicle and along the way, not across the whole map
+        full = (self.map.shape[0] // self.ds, self.map.shape[1] // self.ds)
+        s_full = self._cell(start, full)
+        g_full = self._cell(goal, full)
+        mc = int(np.ceil(self.window_margin / self.res))
+        x0, x1 = max(min(s_full[0], g_full[0]) - mc, 0), min(max(s_full[0], g_full[0]) + mc + 1, full[0])
+        y0, y1 = max(min(s_full[1], g_full[1]) - mc, 0), min(max(s_full[1], g_full[1]) + mc + 1, full[1])
+        occ, known = self._grid(float(start[2]), (x0, x1, y0, y1))
         nx, ny = occ.shape
-        s = self._cell(start, occ.shape)
-        g = self._cell(goal, occ.shape)
+        s = (s_full[0] - x0, s_full[1] - y0)
+        g = (g_full[0] - x0, g_full[1] - y0)
         occ = occ.copy()
         occ[s] = False
         if occ[g]:
@@ -101,9 +125,10 @@ class GlobalPlanner:
                            shape=(nx * ny, nx * ny)).tocsr()
         # distances FROM goal over the reversed graph = cost-to-go TO goal
         dist = dijkstra(graph.T, indices=idx[g], directed=True)
-        self.ctg = dist.reshape(nx, ny)
+        self.ctg = np.full(full, np.inf)
+        self.ctg[x0:x1, y0:y1] = dist.reshape(nx, ny)
         self._goal_z = float(goal[2])
-        self.path = self._descend(s)
+        self.path = self._descend(s_full)
         return self.path
 
     def _descend(self, s: tuple[int, int], max_len: int = 2000) -> list[np.ndarray]:

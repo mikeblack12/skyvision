@@ -66,6 +66,9 @@ class LocalPlanner:
         self.hard_clearance: float | None = None
         self.switch_margin_abs = 5.0      # plan-switch hysteresis (cost units)
         self.switch_margin_rel = 0.2
+        self.stalled = False              # set by the runtime when progress has stopped
+        self.stall_stop_penalty = 20.0    # extra cost of standing still while stalled
+        self.stall_clearance_scale = 0.25 # soft-clearance cost weight while stalled (hard clearance unchanged)
 
     # ------------------------------------------------------------ primitives
     def _rollout_route(self, p0: np.ndarray, v0: np.ndarray, route: np.ndarray, speed: float,
@@ -111,6 +114,24 @@ class LocalPlanner:
             v = v + a * self.cfg.dt
             p = p + v * self.cfg.dt
             P[k], V[k] = p, v
+        return P, V
+
+    def _rollout_batch(self, p0: np.ndarray, v0: np.ndarray, VT: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """_rollout for many target velocities at once: (M,3) -> P, V (M,n,3)."""
+        n = int(round(self.cfg.horizon / self.cfg.dt))
+        M = len(VT)
+        P = np.zeros((M, n, 3))
+        V = np.zeros((M, n, 3))
+        p = np.repeat(p0[None].astype(float), M, axis=0)
+        v = np.repeat(v0[None].astype(float), M, axis=0)
+        dt = self.cfg.dt
+        for k in range(n):
+            a = (VT - v) / dt
+            na = np.linalg.norm(a, axis=1)
+            sc = np.where(na > self.a_max, self.a_max / np.maximum(na, 1e-12), 1.0)
+            v = v + a * sc[:, None] * dt
+            p = p + v * dt
+            P[:, k], V[:, k] = p, v
         return P, V
 
     def candidate_velocities(self, inp: PlannerInput) -> list[tuple[np.ndarray, str]]:
@@ -176,32 +197,56 @@ class LocalPlanner:
             total += float(np.mean(shortfalls[:k]))
         return total
 
-    def evaluate(self, P: np.ndarray, V: np.ndarray, v_target: np.ndarray, label: str,
-                 inp: PlannerInput, vmap: VoxelMap) -> Trajectory:
-        traj = Trajectory(0.0, self.cfg.dt, P, V, label=label)
+    def _inflate(self, inp: PlannerInput, vmap: VoxelMap) -> float:
         inflate = self.radius + self.cfg.sigma_k * inp.depth_sigma
         if self.hard_clearance is not None:
             inflate = max(inflate, self.hard_clearance)
-        dist = vmap.distance(P)
-        if inp.hazards is not None and len(inp.hazards):
-            dist = np.minimum(dist, hazard_distance(P, inp.hazards))
         # already inside the clearance (pushed there by a bird escape, a gust, a late detection):
         # allow paths that do not get closer than now, so the vehicle can climb / back out
         d0 = float(vmap.distance(inp.position[None])[0])
         if inp.hazards is not None and len(inp.hazards):
             d0 = min(d0, float(hazard_distance(inp.position[None], inp.hazards)[0]))
-        inflate = min(inflate, max(d0 - 0.05, 0.0)) if d0 < inflate else inflate
+        return min(inflate, max(d0 - 0.05, 0.0)) if d0 < inflate else inflate
+
+    def _precompute(self, Ps: np.ndarray, Vs: np.ndarray, inp: PlannerInput, vmap: VoxelMap) -> dict:
+        """Every map / route query for all candidates in a few batched calls."""
+        M, n, _ = Ps.shape
+        flat = Ps.reshape(-1, 3)
+        dist = vmap.distance(flat)
+        if inp.hazards is not None and len(inp.hazards):
+            dist = np.minimum(dist, hazard_distance(flat, inp.hazards))
+        pre = {"inflate": self._inflate(inp, vmap), "dist": dist.reshape(M, n),
+               "known": vmap.is_known(flat).reshape(M, n), "sem": vmap.semantic(flat).reshape(M, n)}
+        v_end = Vs[:, -1]
+        s_end = np.linalg.norm(v_end, axis=1)
+        d_stop = np.array([stopping_distance(float(x), self.a_max, self.latency) for x in s_end])
+        u = v_end / np.maximum(s_end, 1e-9)[:, None]
+        stop = Ps[:, -1][:, None, :] + np.linspace(0, 1, 6)[None, :, None] * (u * d_stop[:, None])[:, None, :]
+        pre["stop_min"] = vmap.distance(stop.reshape(-1, 3)).reshape(M, 6).min(1)
+        pre["s_end"] = s_end
+        if inp.cost_to_go is not None:
+            c = inp.cost_to_go(np.vstack([inp.position[None], Ps[:, -1]]))
+            pre["progress"] = np.clip(c[0] - c[1:], -50.0, 50.0)
+        else:
+            pre["progress"] = np.linalg.norm(inp.goal - inp.position) - np.linalg.norm(inp.goal - Ps[:, -1], axis=1)
+        return pre
+
+    def _score(self, i: int, P: np.ndarray, V: np.ndarray, v_target: np.ndarray, label: str,
+               inp: PlannerInput, pre: dict) -> Trajectory:
+        traj = Trajectory(0.0, self.cfg.dt, P, V, label=label)
+        inflate = pre["inflate"]
+        dist = pre["dist"][i]
         if np.any(dist < inflate):
             traj.feasible, traj.cost = False, float("inf")
             return traj
-        cost = 0.0
-        cost += self.cfg.w_clearance * float(np.sum(np.maximum(0.0, self.cfg.clearance_static + inflate - dist) ** 2))
+        cost = self.cfg.w_clearance * float(np.sum(np.maximum(0.0, self.cfg.clearance_static + inflate - dist) ** 2))
+        if self.stalled:      # stuck: accept tighter (still hard-clearance-safe) passages
+            cost *= self.stall_clearance_scale
         # unknown space: penalise flying through it faster than half the cap
         # (the governor already sizes the cap to the reliable sensing range)
-        known = vmap.is_known(P)
         speed = np.linalg.norm(V, axis=1)
-        cost += self.cfg.w_unknown * float(np.sum((~known) * np.maximum(0.0, speed - 0.5 * inp.speed_cap)))
-        cost += self.cfg.w_semantic * float(np.sum(vmap.semantic(P)))
+        cost += self.cfg.w_unknown * float(np.sum((~pre["known"][i]) * np.maximum(0.0, speed - 0.5 * inp.speed_cap)))
+        cost += self.cfg.w_semantic * float(np.sum(pre["sem"][i]))
         agent = self._agent_cvar(P, inp.tracks)
         if agent > 0.5:   # predicted intrusion inside the hard clearance
             traj.feasible, traj.cost = False, float("inf")
@@ -209,23 +254,21 @@ class LocalPlanner:
         cost += self.cfg.w_collision * agent
         # terminal stoppability: the braking path from the trajectory end must
         # not run into a mapped obstacle (unknown space is handled above)
-        v_end = V[-1]
-        s_end = np.linalg.norm(v_end)
-        if s_end > 0.05:
-            d_stop = stopping_distance(s_end, self.a_max, self.latency)
-            stop_pts = P[-1] + np.outer(np.linspace(0, 1, 6), v_end / s_end * d_stop)
-            if np.any(vmap.distance(stop_pts) < inflate):
-                cost += 50.0 * s_end
-        if inp.cost_to_go is not None:
-            c0, c1 = inp.cost_to_go(np.stack([inp.position, P[-1]]))
-            progress = float(np.clip(c0 - c1, -50.0, 50.0))
-        else:
-            progress = np.linalg.norm(inp.goal - inp.position) - np.linalg.norm(inp.goal - P[-1])
-        cost -= self.cfg.w_goal * 10.0 * progress
+        if pre["s_end"][i] > 0.05 and pre["stop_min"][i] < inflate:
+            cost += 50.0 * pre["s_end"][i]
+        cost -= self.cfg.w_goal * 10.0 * float(pre["progress"][i])
+        if self.stalled and float(np.linalg.norm(v_target)) < 0.05:
+            cost += self.stall_stop_penalty
         if inp.prev_velocity_cmd is not None:
             cost += self.cfg.w_smooth * float(np.sum((v_target - inp.prev_velocity_cmd) ** 2))
         traj.cost, traj.feasible = cost, True
         return traj
+
+    def evaluate(self, P: np.ndarray, V: np.ndarray, v_target: np.ndarray, label: str,
+                 inp: PlannerInput, vmap: VoxelMap) -> Trajectory:
+        """Score one candidate (kept for tools and tests; plan() batches)."""
+        pre = self._precompute(P[None], V[None], inp, vmap)
+        return self._score(0, P, V, v_target, label, inp, pre)
 
     def plan(self, inp: PlannerInput, vmap: VoxelMap, t_now: float = 0.0) -> Trajectory:
         feasible: list[Trajectory] = []
@@ -236,6 +279,7 @@ class LocalPlanner:
             if tr.feasible:
                 feasible.append(tr)
 
+        cands: list[tuple[np.ndarray, np.ndarray, np.ndarray, str]] = []
         if inp.route is not None and len(inp.route) >= 2:
             route = np.asarray(inp.route, float)
             route[:, 2] = np.where(np.isfinite(route[:, 2]), route[:, 2], inp.position[2])
@@ -244,12 +288,19 @@ class LocalPlanner:
                 if s < 0.05:
                     continue
                 P, V, v_first = self._rollout_route(inp.position, inp.velocity, route, s)
-                consider(self.evaluate(P, V, v_first, f"route_v{s:.1f}", inp, vmap), v_first)
-        for v_t, label in self.candidate_velocities(inp):
-            if np.linalg.norm(v_t) > inp.speed_cap + 1e-6:
-                v_t = v_t / np.linalg.norm(v_t) * inp.speed_cap
-            P, V = self._rollout(inp.position, inp.velocity, v_t)
-            consider(self.evaluate(P, V, v_t, label, inp, vmap), v_t)
+                cands.append((P, V, v_first, f"route_v{s:.1f}"))
+        vel = self.candidate_velocities(inp)
+        if vel:
+            VT = np.array([v for v, _ in vel], float)
+            nv = np.linalg.norm(VT, axis=1)
+            over = nv > inp.speed_cap + 1e-6
+            VT[over] *= (inp.speed_cap / nv[over])[:, None]
+            Pb, Vb = self._rollout_batch(inp.position, inp.velocity, VT)
+            cands += [(Pb[i], Vb[i], VT[i], lab) for i, (_, lab) in enumerate(vel)]
+        if cands:
+            pre = self._precompute(np.stack([c[0] for c in cands]), np.stack([c[1] for c in cands]), inp, vmap)
+            for i, (P, V, v_t, lab) in enumerate(cands):
+                consider(self._score(i, P, V, v_t, lab, inp, pre), v_t)
 
         if not feasible:
             # nothing safe found: brake (the reactive layer will take over)
@@ -265,7 +316,10 @@ class LocalPlanner:
         # between near-equal options each replan; each flip reverses the
         # commanded heading and the vehicle dithers in place.
         prev = self.last_best.label if self.last_best is not None else None
-        if prev is not None and prev != best.label and prev != "emergency_stop":
+        # never hold on to standing still: "stop" (and "keep" while stalled) must not
+        # out-compete a feasible way forward through the hysteresis margin alone
+        sticky_ok = prev not in (None, "emergency_stop", "stop") and not (self.stalled and prev == "keep")
+        if sticky_ok and prev != best.label:
             same = [t for t in feasible if t.label == prev]
             if same:
                 margin = max(self.switch_margin_abs, self.switch_margin_rel * abs(best.cost))

@@ -244,6 +244,7 @@ class SimVehicle(VehicleInterface):
         self.collided = False
         self.min_clearance = float("inf")
         self.yaw = 0.0
+        self.ext_accel = np.zeros(3)     # external disturbance (gusts), m/s^2
 
     def connect(self) -> None:
         pass
@@ -277,7 +278,7 @@ class SimVehicle(VehicleInterface):
             na = np.linalg.norm(a)
             if na > self.a_max:
                 a *= self.a_max / na
-            a = a + self.rng.normal(0, self.wind_std, 3)
+            a = a + self.rng.normal(0, self.wind_std, 3) + self.ext_accel
             self.v += a * self.dt
             step = self.v * self.dt
             self.p += step
